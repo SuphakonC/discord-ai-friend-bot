@@ -103,37 +103,62 @@ current_persona: str = load_persona_from_file()
 current_voice: str = DEFAULT_VOICE
 current_tts_mode: str = "clone" if os.path.exists(REF_AUDIO_PATH) else "edge"
 _f5_tts = None
+_f5_ref_audio: str = ""
 _f5_ref_text: str = ""
 _f5_lock = asyncio.Lock()
 
 
 def _load_f5_sync():
-    global _f5_tts, _f5_ref_text
+    global _f5_tts, _f5_ref_audio, _f5_ref_text
     if _f5_tts is not None:
         return _f5_tts
     from f5_tts_th.tts import TTS
+    from f5_tts_th.utils_infer import preprocess_ref_audio_text
 
+    ref_text = ""
     if os.path.exists(REF_TEXT_PATH):
         with open(REF_TEXT_PATH, "r", encoding="utf-8") as f:
-            _f5_ref_text = f.read().strip()
+            ref_text = f.read().strip()
     print("[F5-TTS] กำลังโหลดโมเดลโคลนเสียงภาษาไทยลงการ์ดจอ...")
-    _f5_tts = TTS(model="v1")
+    tts = TTS(model="v1")
+    # เตรียมเสียงต้นแบบครั้งเดียว ถ้าใช้ tts.infer() ไลบรารีจะทิ้งไฟล์ .wav ค้างใน TEMP ทุกประโยค
+    _f5_ref_audio, _f5_ref_text = preprocess_ref_audio_text(REF_AUDIO_PATH, ref_text)
+    # ประโยคแรกหลังโหลดช้ากว่าปกติมาก สร้างทิ้งไว้หนึ่งครั้ง คำตอบแรกในห้องจะได้ไม่ค้าง
+    _f5_infer(tts, "สวัสดีเพื่อน")
+    _f5_tts = tts
     print("[F5-TTS] โหลดโมเดลโคลนเสียงพร้อมใช้งานแล้ว!")
     return _f5_tts
+
+
+def _f5_infer(tts, text: str):
+    from f5_tts_th.utils_infer import infer_process
+
+    wav, _, _ = infer_process(
+        _f5_ref_audio,
+        _f5_ref_text,
+        text,
+        tts.f5_model,
+        tts.vocoder,
+        mel_spec_type=tts.vocoder_name,
+        nfe_step=16,
+        speed=1.0,
+    )
+    return wav
+
+
+async def preload_f5():
+    """โหลดโมเดลไว้ล่วงหน้า โดยถือล็อกเดียวกับตอนพูด กันโหลดซ้อนสองรอบ"""
+    try:
+        async with _f5_lock:
+            await asyncio.to_thread(_load_f5_sync)
+    except Exception as exc:
+        print(f"[F5-TTS Error] โหลดไม่สำเร็จ จะใช้ Edge-TTS แทน: {exc}")
 
 
 def _synthesize_clone_sync(text: str, out_wav: str) -> None:
     import soundfile as sf
 
-    tts = _load_f5_sync()
-    wav = tts.infer(
-        ref_audio=REF_AUDIO_PATH,
-        ref_text=_f5_ref_text,
-        gen_text=text,
-        step=16,
-        speed=1.0,
-    )
-    sf.write(out_wav, wav, 24000)
+    sf.write(out_wav, _f5_infer(_load_f5_sync(), text), 24000)
 
 # จัดการสถานะห้องเสียงแยกตามเซิร์ฟเวอร์ (guild_id)
 voice_sinks: dict[int, "FriendVoiceSink"] = {}
@@ -506,7 +531,8 @@ async def speak_in_voice(
 
     interruptible=True: บอทยังฟังอยู่ตอนพูด และหยุดพูดทันทีเมื่อมีเพื่อนพูดแทรก
     """
-    use_clone = current_tts_mode == "clone" and os.path.exists(REF_AUDIO_PATH)
+    # ระหว่างที่โมเดลโคลนเสียงยังโหลดไม่เสร็จ ใช้ Edge-TTS ไปก่อน บอทจะได้ไม่เงียบ
+    use_clone = current_tts_mode == "clone" and _f5_tts is not None and os.path.exists(REF_AUDIO_PATH)
     tmp_path = None
     stream_task = None
 
@@ -617,7 +643,7 @@ async def voice_monitor_loop(guild_id: int, vc: voice_recv.VoiceRecvClient, sink
 async def on_ready():
     print(f"บอทเพื่อน AI (รองรับห้องเสียง) ออนไลน์แล้วในชื่อ: {bot.user} | TTS={current_tts_mode} | FFmpeg: {FFMPEG_PATH}")
     if current_tts_mode == "clone":
-        asyncio.create_task(asyncio.to_thread(_load_f5_sync))
+        asyncio.create_task(preload_f5())
 
 
 @bot.event
@@ -770,6 +796,10 @@ async def change_voice(ctx: commands.Context, gender: str = ""):
             await ctx.send("ยังไม่พบไฟล์เสียงต้นแบบ `my_voice_ref.wav` ครับ")
             return
         current_tts_mode = "clone"
+        if _f5_tts is None:
+            asyncio.create_task(preload_f5())
+            await ctx.send("กำลังโหลด **เสียงโคลนของคุณ (F5-TTS ภาษาไทย)** ครับ ระหว่างนี้ใช้เสียงเดิมไปก่อน พร้อมแล้วจะสลับให้เอง")
+            return
         await ctx.send("เปลี่ยนเป็น **เสียงโคลนของคุณ (F5-TTS ภาษาไทย)** แล้วครับ!")
     elif g in ("หญิง", "female", "f"):
         current_tts_mode = "edge"
