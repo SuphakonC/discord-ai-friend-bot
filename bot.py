@@ -51,6 +51,7 @@ DEFAULT_VOICE = os.getenv("TTS_VOICE", "th-TH-NiwatNeural")  # ผู้ชา�
 OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROFILES_DIR = os.path.join(BASE_DIR, "profiles")
 PERSONA_FILE = os.path.join(BASE_DIR, "persona.txt")
 REF_AUDIO_PATH = os.path.join(BASE_DIR, "my_voice_ref.wav")
 REF_TEXT_PATH = os.path.join(BASE_DIR, "my_voice_ref.txt")
@@ -62,16 +63,54 @@ DEFAULT_PERSONA = (
 )
 
 
-def load_persona_from_file() -> str:
-    if os.path.exists(PERSONA_FILE):
+def list_profiles() -> list[str]:
+    if not os.path.isdir(PROFILES_DIR):
+        return []
+    return sorted(
+        d for d in os.listdir(PROFILES_DIR)
+        if os.path.isdir(os.path.join(PROFILES_DIR, d))
+    )
+
+
+def get_profile_paths(profile_name: str) -> tuple[str, str, str, str]:
+    pdir = os.path.join(PROFILES_DIR, profile_name)
+    return (
+        os.path.join(pdir, "persona.txt"),
+        os.path.join(pdir, "voice_ref.wav"),
+        os.path.join(pdir, "voice_ref.txt"),
+        os.path.join(pdir, "wake_words.txt"),
+    )
+
+
+def load_persona_from_file(profile_name: str | None = None) -> str:
+    candidates = []
+    if profile_name:
+        p_file, _, _, _ = get_profile_paths(profile_name)
+        candidates.append(p_file)
+    candidates.append(PERSONA_FILE)
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    text = f.read().strip()
+                    if text:
+                        return text
+            except OSError:
+                pass
+    return DEFAULT_PERSONA
+
+
+def load_wake_words(profile_name: str) -> str:
+    _, _, _, w_file = get_profile_paths(profile_name)
+    if os.path.exists(w_file):
         try:
-            with open(PERSONA_FILE, "r", encoding="utf-8") as f:
+            with open(w_file, "r", encoding="utf-8") as f:
                 text = f.read().strip()
                 if text:
                     return text
         except OSError:
             pass
-    return DEFAULT_PERSONA
+    return f"{profile_name}, บอท{profile_name}, มาสเตอร์บอท"
 
 # พารามิเตอร์เสียง PCM จาก Discord (48kHz, 16-bit, Stereo = 192,000 bytes/วินาที)
 SAMPLE_RATE = 48000
@@ -99,49 +138,99 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 # เก็บประวัติการคุยแยกตามห้อง (สูงสุด 40 ข้อความล่าสุด)
 channel_histories: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=40))
 auto_chat_channels: set[int] = set()
-current_persona: str = load_persona_from_file()
+current_profile: str = "master" if os.path.isdir(os.path.join(PROFILES_DIR, "master")) else ""
+current_persona: str = load_persona_from_file(current_profile or None)
+current_wake_words: str = load_wake_words(current_profile) if current_profile else "มาสเตอร์บอท, บอทมาสเตอร์"
 current_voice: str = DEFAULT_VOICE
 current_tts_mode: str = "clone" if os.path.exists(REF_AUDIO_PATH) else "edge"
+current_tts_speed: float = 1.0
+ALLOWED_USERNAMES: set[str] = {"peteishere007"}
+ALLOWED_DISPLAY_NAMES: set[str] = {"ขอสมทบทุนค่าหลบหนีจากท่าบ่อ"}
+ALLOWED_USER_IDS: set[int] = set()
 _f5_tts = None
-_f5_ref_audio: str = ""
-_f5_ref_text: str = ""
+_f5_ref_cache: dict[str, tuple[str, str]] = {}
 _f5_lock = asyncio.Lock()
 
 
+async def is_authorized_user(user: discord.abc.User) -> bool:
+    if await bot.is_owner(user):
+        return True
+    if user.id in ALLOWED_USER_IDS:
+        return True
+    uname = (getattr(user, "name", "") or "").lower()
+    dname = (getattr(user, "display_name", "") or "").strip()
+    return uname in ALLOWED_USERNAMES or dname in ALLOWED_DISPLAY_NAMES
+
+
+def is_authorized_cmd():
+    async def predicate(ctx: commands.Context) -> bool:
+        if await is_authorized_user(ctx.author):
+            return True
+        raise commands.CheckFailure("not_authorized")
+
+    return commands.check(predicate)
+
+
+def get_active_ref_voice() -> tuple[str | None, str]:
+    """คืนค่า (path ของไฟล์เสียงต้นแบบ, ข้อความต้นแบบ) ตามโปรไฟล์ที่ใช้งานอยู่"""
+    if current_profile:
+        _, v_wav, v_txt, _ = get_profile_paths(current_profile)
+        if os.path.exists(v_wav):
+            ref_txt = ""
+            if os.path.exists(v_txt):
+                with open(v_txt, "r", encoding="utf-8") as f:
+                    ref_txt = f.read().strip()
+            return v_wav, ref_txt
+        return None, ""
+
+    if os.path.exists(REF_AUDIO_PATH):
+        ref_txt = ""
+        if os.path.exists(REF_TEXT_PATH):
+            with open(REF_TEXT_PATH, "r", encoding="utf-8") as f:
+                ref_txt = f.read().strip()
+        return REF_AUDIO_PATH, ref_txt
+    return None, ""
+
+
+def _get_preprocessed_ref(ref_wav: str, ref_txt: str) -> tuple[str, str]:
+    """เตรียมเสียงต้นแบบครั้งเดียวต่อไฟล์ กันไลบรารีทิ้งไฟล์ .wav ค้างใน TEMP ทุกประโยค"""
+    if ref_wav not in _f5_ref_cache:
+        from f5_tts_th.utils_infer import preprocess_ref_audio_text
+
+        _f5_ref_cache[ref_wav] = preprocess_ref_audio_text(ref_wav, ref_txt)
+    return _f5_ref_cache[ref_wav]
+
+
 def _load_f5_sync():
-    global _f5_tts, _f5_ref_audio, _f5_ref_text
+    global _f5_tts
     if _f5_tts is not None:
         return _f5_tts
     from f5_tts_th.tts import TTS
-    from f5_tts_th.utils_infer import preprocess_ref_audio_text
 
-    ref_text = ""
-    if os.path.exists(REF_TEXT_PATH):
-        with open(REF_TEXT_PATH, "r", encoding="utf-8") as f:
-            ref_text = f.read().strip()
     print("[F5-TTS] กำลังโหลดโมเดลโคลนเสียงภาษาไทยลงการ์ดจอ...")
     tts = TTS(model="v1")
-    # เตรียมเสียงต้นแบบครั้งเดียว ถ้าใช้ tts.infer() ไลบรารีจะทิ้งไฟล์ .wav ค้างใน TEMP ทุกประโยค
-    _f5_ref_audio, _f5_ref_text = preprocess_ref_audio_text(REF_AUDIO_PATH, ref_text)
-    # ประโยคแรกหลังโหลดช้ากว่าปกติมาก สร้างทิ้งไว้หนึ่งครั้ง คำตอบแรกในห้องจะได้ไม่ค้าง
-    _f5_infer(tts, "สวัสดีเพื่อน")
+    ref_wav, ref_txt = get_active_ref_voice()
+    if ref_wav is not None:
+        p_audio, p_text = _get_preprocessed_ref(ref_wav, ref_txt)
+        # อุ่นเครื่อง 1 ครั้ง คำตอบแรกในห้องเสียงจะได้ไม่ค้าง
+        _f5_infer(tts, "สวัสดีเพื่อน", p_audio, p_text)
     _f5_tts = tts
     print("[F5-TTS] โหลดโมเดลโคลนเสียงพร้อมใช้งานแล้ว!")
     return _f5_tts
 
 
-def _f5_infer(tts, text: str):
+def _f5_infer(tts, text: str, ref_audio: str, ref_text: str):
     from f5_tts_th.utils_infer import infer_process
 
     wav, _, _ = infer_process(
-        _f5_ref_audio,
-        _f5_ref_text,
+        ref_audio,
+        ref_text,
         text,
         tts.f5_model,
         tts.vocoder,
         mel_spec_type=tts.vocoder_name,
         nfe_step=16,
-        speed=1.0,
+        speed=current_tts_speed,
     )
     return wav
 
@@ -155,10 +244,12 @@ async def preload_f5():
         print(f"[F5-TTS Error] โหลดไม่สำเร็จ จะใช้ Edge-TTS แทน: {exc}")
 
 
-def _synthesize_clone_sync(text: str, out_wav: str) -> None:
+def _synthesize_clone_sync(text: str, out_wav: str, ref_wav: str, ref_txt: str) -> None:
     import soundfile as sf
 
-    sf.write(out_wav, _f5_infer(_load_f5_sync(), text), 24000)
+    tts = _load_f5_sync()
+    p_audio, p_text = _get_preprocessed_ref(ref_wav, ref_txt)
+    sf.write(out_wav, _f5_infer(tts, text, p_audio, p_text), 24000)
 
 # จัดการสถานะห้องเสียงแยกตามเซิร์ฟเวอร์ (guild_id)
 voice_sinks: dict[int, "FriendVoiceSink"] = {}
@@ -388,13 +479,12 @@ async def generate_voice_reply(guild_id: int, utterances: list[tuple[str, bytes]
 
     if mode == "wake":
         rule_text = (
-            "โหมดเรียกชื่อ: ตอบกลับเฉพาะเมื่อคนพูดเรียกชื่อ 'มาสเตอร์บอท', 'บอทมาสเตอร์', "
-            "'Master Bot', 'Bot Master' หรือถามตรงมาที่บอทเท่านั้น "
-            "ถ้าไม่ได้เรียกชื่อบอทให้ใส่ REPLY เป็น [IGNORE]"
+            f"โหมดเรียกชื่อ: ตอบกลับเฉพาะเมื่อคนพูดเรียกชื่อ ({current_wake_words}) "
+            "หรือถามตรงมาที่บอทเท่านั้น ถ้าไม่ได้เรียกชื่อบอทให้ใส่ REPLY เป็น [IGNORE]"
         )
     else:
         rule_text = (
-            "โหมดคุยเป็นกลุ่ม: ในห้องมีเพื่อนหลายคนคุยกันอยู่ ชื่อเรียกของคุณคือ 'มาสเตอร์บอท' หรือ 'บอทมาสเตอร์' "
+            f"โหมดคุยเป็นกลุ่ม: ในห้องมีเพื่อนหลายคนคุยกันอยู่ ชื่อเรียกของคุณตอนนี้คือ ({current_wake_words}) "
             "ถ้าเป็นเสียงรบกวน พูดสั้นๆ แค่อุทาน/หัวเราะ หรือเพื่อนกำลังคุยกันเองไม่ได้ชวนบอท ให้ใส่ REPLY เป็น [IGNORE] "
             "ถ้าเรียกชื่อคุณ ทักบอท ถามคำถาม หรือชวนคุย ให้ตอบโต้กลับเป็นภาษาไทยแบบเพื่อนคุยกันสั้นๆ กระชับ 1-2 ประโยค และเรียกชื่อคนพูดให้ถูกคน"
         )
@@ -531,19 +621,20 @@ async def speak_in_voice(
 
     interruptible=True: บอทยังฟังอยู่ตอนพูด และหยุดพูดทันทีเมื่อมีเพื่อนพูดแทรก
     """
-    # ระหว่างที่โมเดลโคลนเสียงยังโหลดไม่เสร็จ ใช้ Edge-TTS ไปก่อน บอทจะได้ไม่เงียบ
-    use_clone = current_tts_mode == "clone" and _f5_tts is not None and os.path.exists(REF_AUDIO_PATH)
+    # ระหว่างที่โมเดลโคลนเสียงยังโหลดไม่เสร็จ หรือโปรไฟล์นี้ยังไม่มีเสียงต้นแบบ ใช้ Edge-TTS ไปก่อน บอทจะได้ไม่เงียบ
+    ref_wav, ref_txt = get_active_ref_voice()
+    use_clone = current_tts_mode == "clone" and _f5_tts is not None and ref_wav is not None
     tmp_path = None
     stream_task = None
 
     try:
-        if use_clone:
+        if use_clone and ref_wav is not None:
             tmp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
             tmp_path = tmp_file.name
             tmp_file.close()
             try:
                 async with _f5_lock:
-                    await asyncio.to_thread(_synthesize_clone_sync, text, tmp_path)
+                    await asyncio.to_thread(_synthesize_clone_sync, text, tmp_path, ref_wav, ref_txt)
             except Exception as exc:
                 print(f"[F5-TTS Error] fallback เป็น Edge-TTS: {exc}")
                 use_clone = False
@@ -648,8 +739,8 @@ async def on_ready():
 
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    if isinstance(error, commands.NotOwner):
-        await ctx.send("คำสั่งนี้เฉพาะเจ้าของบอทเท่านั้นที่สั่งได้ครับ")
+    if isinstance(error, (commands.NotOwner, commands.CheckFailure)):
+        await ctx.send("คำสั่งนี้เฉพาะเจ้าของบอทหรือผู้ที่ได้รับสิทธิ์เท่านั้นที่สั่งได้ครับ")
         return
     if isinstance(error, commands.CommandNotFound):
         return
@@ -665,14 +756,13 @@ async def on_message(message: discord.Message):
         await bot.process_commands(message)
         return
 
-    # โหมด !mode tts: ถ้าเจ้าของบอทพิมพ์ในช่องที่เปิดไว้ บอทจะพูดตามข้อความนั้นในห้องเสียงทันที
+    # โหมด !mode tts: ถ้าเจ้าของหรือผู้ที่ได้รับสิทธิ์พิมพ์ในช่องที่เปิดไว้ บอทจะพูดตามข้อความนั้นในห้องเสียงทันที
     if (
         message.guild is not None
         and voice_listen_mode.get(message.guild.id) == "tts"
         and tts_text_channels.get(message.guild.id) == message.channel.id
     ):
-        is_owner = await bot.is_owner(message.author)
-        if is_owner:
+        if await is_authorized_user(message.author):
             text_to_speak = message.clean_content.strip()
             vc = message.guild.voice_client
             if text_to_speak and vc is not None and vc.is_connected():
@@ -716,7 +806,7 @@ async def on_message(message: discord.Message):
 
 
 @bot.command(name="join")
-@commands.is_owner()
+@is_authorized_cmd()
 async def join_voice(ctx: commands.Context):
     """เรียกบอทเข้าห้องเสียง Voice Channel ที่คุณอยู่"""
     if not ctx.author.voice or not ctx.author.voice.channel:
@@ -755,7 +845,7 @@ async def join_voice(ctx: commands.Context):
 
 
 @bot.command(name="leave")
-@commands.is_owner()
+@is_authorized_cmd()
 async def leave_voice(ctx: commands.Context):
     """สั่งบอทออกจากห้องเสียง"""
     guild_id = ctx.guild.id
@@ -772,7 +862,7 @@ async def leave_voice(ctx: commands.Context):
 
 
 @bot.command(name="say")
-@commands.is_owner()
+@is_authorized_cmd()
 async def say_voice(ctx: commands.Context, *, text: str):
     """สั่งให้บอทพูดข้อความที่ต้องการในห้องเสียงทันที"""
     vc = ctx.voice_client
@@ -785,22 +875,33 @@ async def say_voice(ctx: commands.Context, *, text: str):
         await speak_in_voice(vc, text, sink)
 
 
+@bot.command(name="speed")
+@is_authorized_cmd()
+async def set_voice_speed(ctx: commands.Context, speed: float = 1.0):
+    """ปรับความเร็วเสียงพูดโคลน (เช่น !speed 1.0 หรือ !speed 1.25)"""
+    global current_tts_speed
+    speed = max(0.7, min(speed, 1.8))
+    current_tts_speed = speed
+    await ctx.send(f"ปรับความเร็วเสียงพูดเป็น **{speed}x** แล้วครับ!")
+
+
 @bot.command(name="voice")
-@commands.is_owner()
+@is_authorized_cmd()
 async def change_voice(ctx: commands.Context, gender: str = ""):
-    """เปลี่ยนเสียงพูด: !voice clone (เสียงโคลนของคุณ), !voice ชาย หรือ !voice หญิง"""
+    """เปลี่ยนเสียงพูด: !voice clone (เสียงโคลนของโปรไฟล์นี้), !voice ชาย หรือ !voice หญิง"""
     global current_voice, current_tts_mode
     g = gender.lower().strip()
     if g in ("clone", "โคลน", "ผม", "ฉัน", "me"):
-        if not os.path.exists(REF_AUDIO_PATH):
-            await ctx.send("ยังไม่พบไฟล์เสียงต้นแบบ `my_voice_ref.wav` ครับ")
+        ref_wav, _ = get_active_ref_voice()
+        if ref_wav is None:
+            await ctx.send(f"โปรไฟล์ `{current_profile or 'default'}` ยังไม่มีไฟล์เสียงต้นแบบครับ")
             return
         current_tts_mode = "clone"
         if _f5_tts is None:
             asyncio.create_task(preload_f5())
-            await ctx.send("กำลังโหลด **เสียงโคลนของคุณ (F5-TTS ภาษาไทย)** ครับ ระหว่างนี้ใช้เสียงเดิมไปก่อน พร้อมแล้วจะสลับให้เอง")
+            await ctx.send("กำลังโหลด **เสียงโคลน (F5-TTS ภาษาไทย)** ครับ ระหว่างนี้ใช้เสียงเดิมไปก่อน พร้อมแล้วจะสลับให้เอง")
             return
-        await ctx.send("เปลี่ยนเป็น **เสียงโคลนของคุณ (F5-TTS ภาษาไทย)** แล้วครับ!")
+        await ctx.send("เปลี่ยนเป็น **เสียงโคลน (F5-TTS ภาษาไทย)** แล้วครับ!")
     elif g in ("หญิง", "female", "f"):
         current_tts_mode = "edge"
         current_voice = "th-TH-PremwadeeNeural"
@@ -811,12 +912,12 @@ async def change_voice(ctx: commands.Context, gender: str = ""):
         await ctx.send("เปลี่ยนเป็นเสียงผู้ชายภาษาไทย (`Edge-TTS`) แล้วครับ")
     else:
         await ctx.send(
-            f"โหมดเสียงปัจจุบัน: `{current_tts_mode}` — ใช้ `!voice clone` (เสียงของคุณ), `!voice ชาย` หรือ `!voice หญิง` ครับ"
+            f"โหมดเสียงปัจจุบัน: `{current_tts_mode}` (ความเร็ว `{current_tts_speed}x`) — ใช้ `!voice clone`, `!voice ชาย` หรือ `!voice หญิง` ครับ"
         )
 
 
 @bot.command(name="auto")
-@commands.is_owner()
+@is_authorized_cmd()
 async def toggle_auto(ctx: commands.Context):
     """เปิด/ปิดโหมดคุยแชทข้อความอัตโนมัติในห้องนี้โดยไม่ต้องแท็กบอท"""
     channel_id = ctx.channel.id
@@ -829,7 +930,7 @@ async def toggle_auto(ctx: commands.Context):
 
 
 @bot.command(name="persona")
-@commands.is_owner()
+@is_authorized_cmd()
 async def set_persona(ctx: commands.Context, *, instruction: str):
     """เปลี่ยนบุคลิกหรือสั่งบทบาทให้บอท"""
     global current_persona
@@ -837,10 +938,66 @@ async def set_persona(ctx: commands.Context, *, instruction: str):
     await ctx.send(f"อัปเดตบุคลิกบอทเรียบร้อยครับ:\n> {instruction}")
 
 
+@bot.command(name="profile")
+@is_authorized_cmd()
+async def manage_profile(ctx: commands.Context, action_or_name: str = "", new_name: str = ""):
+    """สลับหรือสร้างโปรไฟล์ตัวตนของบอท: !profile, !profile master, !profile pete, !profile add <ชื่อ>"""
+    global current_profile, current_persona, current_wake_words
+    profiles = list_profiles()
+
+    if not action_or_name:
+        plist = ", ".join(f"`{p}`" for p in profiles) if profiles else "(ยังไม่มี)"
+        ref_wav, _ = get_active_ref_voice()
+        voice_status = "มีเสียงโคลนแล้ว" if ref_wav else "ยังไม่มีเสียงโคลน (ใช้ Edge-TTS แทน)"
+        await ctx.send(
+            f"โปรไฟล์ปัจจุบัน: **`{current_profile or 'default'}`** ({voice_status})\n"
+            f"โปรไฟล์ทั้งหมด: {plist}\n"
+            f"สลับโปรไฟล์: `!profile <ชื่อ>` | เพิ่มโปรไฟล์ใหม่: `!profile add <ชื่อ>`"
+        )
+        return
+
+    if action_or_name.lower() == "add":
+        name = new_name.strip().lower()
+        if not name or not name.isalnum():
+            await ctx.send("กรุณาตั้งชื่อโปรไฟล์เป็นตัวอักษร/ตัวเลขติดกัน เช่น `!profile add pete` ครับ")
+            return
+        pdir = os.path.join(PROFILES_DIR, name)
+        os.makedirs(pdir, exist_ok=True)
+        p_file, _, _, w_file = get_profile_paths(name)
+        if not os.path.exists(p_file):
+            with open(p_file, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[บุคลิกหลัก]\nคุณคือตัวแทนของ '{name}' ในห้องเสียง Discord พูดจาเป็นกันเอง ภาษาไทยธรรมชาติ 1-2 ประโยค\n"
+                )
+        if not os.path.exists(w_file):
+            with open(w_file, "w", encoding="utf-8") as f:
+                f.write(f"{name}, บอท{name}\n")
+        await ctx.send(f"สร้างโปรไฟล์ **`{name}`** เรียบร้อยแล้วครับ! พิมพ์ `!profile {name}` เพื่อสลับไปใช้งานได้เลย")
+        return
+
+    target = action_or_name.strip().lower()
+    if target not in profiles:
+        plist = ", ".join(f"`{p}`" for p in profiles)
+        await ctx.send(f"ไม่พบโปรไฟล์ `{target}` ครับ โปรไฟล์ที่มีตอนนี้: {plist}")
+        return
+
+    current_profile = target
+    current_persona = load_persona_from_file(current_profile)
+    current_wake_words = load_wake_words(current_profile)
+    if ctx.guild:
+        channel_histories[ctx.guild.id].clear()
+    ref_wav, _ = get_active_ref_voice()
+    voice_note = "ใช้เสียงโคลนของโปรไฟล์นี้" if ref_wav else "โปรไฟล์นี้ยังไม่มีเสียงโคลน (ใช้เสียง Edge-TTS แทนชั่วคราว)"
+    await ctx.send(
+        f"สลับร่างเป็นโปรไฟล์ **`{current_profile}`** เรียบร้อยครับ! ({voice_note})\n"
+        f"ชื่อเรียก: `{current_wake_words}`"
+    )
+
+
 @bot.command(name="teach")
-@commands.is_owner()
+@is_authorized_cmd()
 async def teach_style(ctx: commands.Context, *, pair: str):
-    """เทรนสไตล์การตอบเพิ่มถาวร: !teach สิ่งที่เพื่อนพูด | คำตอบสไตล์คุณ"""
+    """เทรนสไตล์การตอบเพิ่มถาวรให้โปรไฟล์ปัจจุบัน: !teach สิ่งที่เพื่อนพูด | คำตอบสไตล์คนนั้น"""
     global current_persona
     if "|" not in pair:
         await ctx.send("รูปแบบคำสั่ง: `!teach สิ่งที่เพื่อนพูด | คำตอบสไตล์คุณ` ครับ (คั่นด้วยเครื่องหมาย `|`)")
@@ -850,59 +1007,62 @@ async def teach_style(ctx: commands.Context, *, pair: str):
         await ctx.send("กรุณาใส่ทั้งฝั่งเพื่อนพูดและคำตอบสไตล์คุณครับ")
         return
 
+    target_file = get_profile_paths(current_profile)[0] if current_profile else PERSONA_FILE
     entry = f"\nเพื่อน: {friend_line}\nตอบ: {reply_line}\n"
-    with open(PERSONA_FILE, "a", encoding="utf-8") as f:
+    with open(target_file, "a", encoding="utf-8") as f:
         f.write(entry)
-    current_persona = load_persona_from_file()
-    await ctx.send(f"จำสไตล์นี้ลง `persona.txt` แล้วครับ!\n> เพื่อน: {friend_line}\n> ตอบ: {reply_line}")
+    current_persona = load_persona_from_file(current_profile or None)
+    await ctx.send(f"จำสไตล์นี้ลงโปรไฟล์ `{current_profile or 'default'}` แล้วครับ!\n> เพื่อน: {friend_line}\n> ตอบ: {reply_line}")
 
 
 @bot.command(name="learn")
-@commands.is_owner()
-async def learn_from_channel(ctx: commands.Context, limit: int = 150):
-    """ดึงประวัติแชทของเจ้าของบอทในห้องนี้มาวิเคราะห์สไตล์การพูดแล้วบันทึกลง persona.txt อัตโนมัติ"""
+@is_authorized_cmd()
+async def learn_from_channel(ctx: commands.Context, member: discord.Member | None = None, limit: int = 150):
+    """ดึงประวัติแชทของเจ้าของ (หรือเพื่อนที่แท็ก เช่น !learn @พี) มาวิเคราะห์สไตล์แล้วบันทึกลงโปรไฟล์ปัจจุบัน"""
     global current_persona
     if ai_client is None:
         await ctx.send("ยังไม่ได้ตั้งค่า GEMINI_API_KEY ครับ")
         return
 
+    target_user = member or (ctx.message.mentions[0] if ctx.message.mentions else ctx.author)
     limit = max(20, min(limit, 500))
-    status_msg = await ctx.send(f"กำลังอ่านประวัติแชทล่าสุด {limit} ข้อความในห้องนี้เพื่อเรียนรู้สไตล์การพูดของคุณครับ...")
+    status_msg = await ctx.send(
+        f"กำลังอ่านประวัติแชทล่าสุด {limit} ข้อความของ **{target_user.display_name}** เพื่อเทรนโปรไฟล์ `{current_profile or 'default'}` ครับ..."
+    )
 
-    owner_id = ctx.author.id
+    target_id = target_user.id
     messages = [m async for m in ctx.channel.history(limit=limit, oldest_first=True)]
 
     samples: list[str] = []
-    owner_count = 0
+    match_count = 0
     for idx, msg in enumerate(messages):
         if msg.author.bot or msg.content.startswith("!"):
             continue
         text = msg.content.strip()
         if not text:
             continue
-        if msg.author.id == owner_id:
-            owner_count += 1
-            # เก็บข้อความก่อนหน้าของเพื่อนไว้เป็นบริบทด้วยถ้ามี
+        if msg.author.id == target_id:
+            match_count += 1
             if idx > 0:
                 prev = messages[idx - 1]
-                if not prev.author.bot and prev.author.id != owner_id and prev.content.strip():
+                if not prev.author.bot and prev.author.id != target_id and prev.content.strip():
                     samples.append(f"เพื่อน ({prev.author.display_name}): {prev.content.strip()}")
-            samples.append(f"เจ้าของ: {text}")
+            samples.append(f"{target_user.display_name}: {text}")
 
-    if owner_count < 3:
-        await status_msg.edit(content="เจอข้อความของคุณในห้องนี้น้อยเกินไปครับ ลองไปพิมพ์ `!learn` ในห้องที่คุณคุยกับเพื่อนบ่อยๆ ดูนะ")
+    if match_count < 3:
+        await status_msg.edit(content=f"เจอข้อความของ **{target_user.display_name}** ในห้องนี้น้อยเกินไปครับ ลองไปพิมพ์ `!learn` ในห้องที่คุยบ่อยๆ ดูนะ")
         return
 
     sample_block = "\n".join(samples[-120:])
     analyze_prompt = (
-        "ด้านล่างนี้คือประวัติแชทจริงของ 'เจ้าของ' ที่คุยกับเพื่อนใน Discord\n"
-        "จงวิเคราะห์สไตล์การพูด คำติดปาก น้ำเสียง จังหวะการพิมพ์/พูด และอารมณ์ขันของ 'เจ้าของ' "
-        "แล้วเขียนเป็นไฟล์ System Prompt ภาษาไทยสำหรับบอทชื่อ 'มาสเตอร์บอท' ที่จะสวมบทบาทคุยแทนเจ้าของในห้องเสียง Discord\n\n"
+        f"ด้านล่างนี้คือประวัติแชทจริงของ '{target_user.display_name}' ที่คุยกับเพื่อนใน Discord\n"
+        f"จงวิเคราะห์สไตล์การพูด คำติดปาก น้ำเสียง จังหวะการพูด และอารมณ์ขันของ '{target_user.display_name}' "
+        f"แล้วเขียนเป็นไฟล์ System Prompt ภาษาไทยสำหรับบอทโปรไฟล์ '{current_profile or target_user.display_name}' ที่จะสวมบทบาทคุยแทนในห้องเสียง Discord\n\n"
         "โครงสร้างที่ต้องส่งกลับมา (ภาษาไทยทั้งหมด):\n"
         "[บุคลิกหลัก]\n"
-        "(สรุปนิสัยและวิธีพูดของเจ้าของ ห้ามพูดว่าตัวเองเป็น AI ตอบสั้นกระชับ 1-2 ประโยคเหมาะกับพูดในไมค์ ห้ามใส่มาร์กดาวน์ อีโมจิ ลิงก์ รหัสห้อง หรือคำพิมพ์ผิดภาษาอังกฤษเช่น fuk/Qr/kfkdsjff)\n\n"
+        "(สรุปนิสัยและวิธีพูด ห้ามพูดว่าตัวเองเป็น AI ตอบสั้นกระชับ 1-2 ประโยคเหมาะกับพูดในไมค์ ห้ามใส่มาร์กดาวน์ อีโมจิ ลิงก์ รหัสห้อง หรือคำพิมพ์ผิดภาษาอังกฤษเช่น fuk/Qr/kfkdsjff)\n\n"
         "[สไตล์การพูดและคำติดปาก]\n"
-        "(ลิสต์คำติดปากภาษาไทยและน้ำเสียงที่เจ้าของใช้พูดจริง ห้ามใส่คำสบถภาษาอังกฤษหรือแป้นพิมพ์มั่ว)\n\n"
+        "(ลิสต์คำติดปากภาษาไทยและน้ำเสียงที่ใช้พูดจริง ห้ามใส่คำสบถภาษาอังกฤษหรือแป้นพิมพ์มั่ว)\n\n"
         "[ตัวอย่างบทสนทนา (Few-Shot เทรนสไตล์)]\n"
         "(สร้างตัวอย่าง 6-8 คู่ ในรูปแบบ เพื่อน: ... / ตอบ: ... เป็นภาษาไทยพูดธรรมชาติสำหรับออกเสียงในไมค์)\n\n"
         f"ประวัติแชทจริง:\n{sample_block}"
@@ -919,27 +1079,30 @@ async def learn_from_channel(ctx: commands.Context, limit: int = 150):
             await status_msg.edit(content="วิเคราะห์ไม่สำเร็จครับ ลองใหม่อีกครั้งนะ")
             return
 
-        with open(PERSONA_FILE, "w", encoding="utf-8") as f:
+        target_file = get_profile_paths(current_profile)[0] if current_profile else PERSONA_FILE
+        with open(target_file, "w", encoding="utf-8") as f:
             f.write(learned + "\n")
         current_persona = learned
         await status_msg.edit(
-            content=f"เรียนรู้สไตล์จากข้อความของคุณ {owner_count} ข้อความ และอัปเดตลง `persona.txt` เรียบร้อยแล้วครับ! ลองคุยดูได้เลย"
+            content=f"เรียนรู้สไตล์จากข้อความของ **{target_user.display_name}** ({match_count} ข้อความ) ลงโปรไฟล์ `{current_profile or 'default'}` เรียบร้อยแล้วครับ!"
         )
     except Exception as exc:
         await status_msg.edit(content=f"เกิดข้อผิดพลาดตอนวิเคราะห์แชทครับ: {exc}")
 
 
 @bot.command(name="reload")
-@commands.is_owner()
+@is_authorized_cmd()
 async def reload_persona(ctx: commands.Context):
-    """โหลดไฟล์ persona.txt ใหม่โดยไม่ต้องรีสตาร์ทบอท"""
-    global current_persona
-    current_persona = load_persona_from_file()
-    await ctx.send("โหลดโปรไฟล์สไตล์การพูดจาก `persona.txt` ใหม่เรียบร้อยแล้วครับ!")
+    """โหลดโปรไฟล์ปัจจุบันใหม่โดยไม่ต้องรีสตาร์ทบอท"""
+    global current_persona, current_wake_words
+    current_persona = load_persona_from_file(current_profile or None)
+    if current_profile:
+        current_wake_words = load_wake_words(current_profile)
+    await ctx.send(f"โหลดโปรไฟล์ `{current_profile or 'default'}` ใหม่เรียบร้อยแล้วครับ!")
 
 
 @bot.command(name="mode")
-@commands.is_owner()
+@is_authorized_cmd()
 async def set_voice_mode(ctx: commands.Context, mode: str = ""):
     """สลับโหมดห้องเสียง: !mode group (ร่วมวงคุย), !mode wake (ตอบตอนเรียกชื่อ), !mode tts (พูดเฉพาะที่เจ้าของพิมพ์)"""
     m = mode.lower().strip()
@@ -967,7 +1130,7 @@ async def set_voice_mode(ctx: commands.Context, mode: str = ""):
 
 
 @bot.command(name="focus")
-@commands.is_owner()
+@is_authorized_cmd()
 async def set_voice_focus(ctx: commands.Context, target: str = ""):
     """ล็อกให้บอทฟังเฉพาะคนที่แท็ก (!focus @เพื่อน) หรือยกเลิก (!focus off)"""
     if target.lower() in ("off", "all", "ยกเลิก", "ทุกคน"):
@@ -984,7 +1147,7 @@ async def set_voice_focus(ctx: commands.Context, target: str = ""):
 
 
 @bot.command(name="reset")
-@commands.is_owner()
+@is_authorized_cmd()
 async def reset_history(ctx: commands.Context):
     """ล้างความจำการคุยในห้องและเซิร์ฟเวอร์นี้"""
     channel_histories[ctx.channel.id].clear()
