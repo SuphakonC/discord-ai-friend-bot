@@ -4,6 +4,7 @@ import glob
 import io
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -77,6 +78,11 @@ BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH
 MIN_SPEECH_SECONDS = 0.55
 SILENCE_TRIGGER_SECONDS = 0.70
 MAX_BUFFER_SECONDS = 12.0
+# พูดแทรกบอท: ต้องมีเสียงดังพอรวมกันนานเท่านี้ บอทถึงจะหยุดพูด (กันเสียงคลิกหรือเสียงหายใจ)
+BARGE_IN_SECONDS = 0.40
+BARGE_IN_RMS = 500.0
+# เฟรมที่เข้ารหัส DAVE ลงท้ายด้วย 2 ไบต์นี้เสมอ (https://daveprotocol.com/#payload-format)
+DAVE_MAGIC_MARKER = b"\xfa\xfa"
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -169,6 +175,8 @@ class FriendVoiceSink(voice_recv.AudioSink):
         self.user_names: dict[int, str] = {}
         self.last_spoke: dict[int, float] = {}
         self.paused: bool = False
+        # วินาทีของเสียงดังที่แต่ละคนพูดทับบอท นับใหม่ทุกครั้งที่บอทเริ่มพูด
+        self.talk_over: dict[int, float] = defaultdict(float)
 
     def wants_opus(self) -> bool:
         return True  # รับ Opus ดิบเพื่อถอดรหัส DAVE E2EE และกัน Router แครช
@@ -194,8 +202,10 @@ class FriendVoiceSink(voice_recv.AudioSink):
             try:
                 opus_data = dave_session.decrypt(uid, davey.MediaType.audio, opus_data)
             except Exception:
-                # ถ้าเฟรมยังไม่เข้ารหัสหรือถอดไม่ได้ ข้ามเฟรมนี้ไปก่อน
-                pass
+                # เฟรมที่ยังเข้ารหัสอยู่ต้องทิ้ง ถ้าส่งเข้า Opus จะกลายเป็นเสียงซ่า
+                # ส่วนเฟรมที่ไม่ได้เข้ารหัส (ช่วงสลับโหมด) ใช้ต่อได้เลย
+                if opus_data.endswith(DAVE_MAGIC_MARKER):
+                    return
 
         # แปลง Opus -> PCM 48kHz Stereo
         decoder = self.decoders.get(uid)
@@ -213,14 +223,25 @@ class FriendVoiceSink(voice_recv.AudioSink):
 
         self.user_names[uid] = getattr(user, "display_name", str(user))
         buf = self.buffers[uid]
-        if len(buf) < int(BYTES_PER_SECOND * MAX_BUFFER_SECONDS):
-            buf.extend(pcm)
+        buf.extend(pcm)
+        # พูดยาวเกินกำหนดให้ตัดช่วงต้นทิ้ง เพราะคำถามมักอยู่ท้ายประโยค
+        overflow = len(buf) - int(BYTES_PER_SECOND * MAX_BUFFER_SECONDS)
+        if overflow > 0:
+            del buf[:overflow]
         self.last_spoke[uid] = time.monotonic()
 
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        if float(np.sqrt(np.mean(samples * samples))) >= BARGE_IN_RMS:
+            self.talk_over[uid] += len(pcm) / BYTES_PER_SECOND
+
+    def someone_talks_over(self) -> bool:
+        """มีเพื่อนพูดแทรกตอนบอทกำลังพูดอยู่หรือไม่"""
+        return any(seconds >= BARGE_IN_SECONDS for seconds in list(self.talk_over.values()))
+
     def pop_ready_utterances(self) -> list[tuple[str, bytes]]:
-        """ดึงเสียงของเพื่อนที่พูดจบแล้ว (เงียบเกิน SILENCE_TRIGGER_SECONDS)"""
+        """ดึงเสียงของเพื่อนที่พูดจบแล้ว (เงียบเกิน SILENCE_TRIGGER_SECONDS) เรียงตามคนที่พูดจบก่อน"""
         now = time.monotonic()
-        ready: list[tuple[str, bytes]] = []
+        ready: list[tuple[float, str, bytes]] = []
 
         for uid in list(self.buffers.keys()):
             last_t = self.last_spoke.get(uid, 0.0)
@@ -235,9 +256,10 @@ class FriendVoiceSink(voice_recv.AudioSink):
                 pcm_bytes = bytes(buf)
                 self.buffers[uid].clear()
                 if duration >= MIN_SPEECH_SECONDS:
-                    ready.append((self.user_names.get(uid, "เพื่อน"), pcm_bytes))
+                    ready.append((last_t, self.user_names.get(uid, "เพื่อน"), pcm_bytes))
 
-        return ready
+        ready.sort(key=lambda item: item[0])
+        return [(name, pcm) for _, name, pcm in ready]
 
     def clear_buffers(self):
         self.buffers.clear()
@@ -296,7 +318,32 @@ async def generate_text_reply(context_id: int, author_name: str, user_text: str)
     return reply_text
 
 
-async def generate_voice_reply(guild_id: int, speaker_name: str, wav_bytes: bytes) -> str | None:
+HEARD_LINE = re.compile(r"^HEARD\s*(\d*)\s*:\s*(.*)$", re.IGNORECASE)
+REPLY_LINE = re.compile(r"^REPLY\s*:\s*", re.IGNORECASE)
+
+
+def parse_voice_response(raw_text: str, count: int) -> tuple[dict[int, str], str | None]:
+    """แยกคำตอบของ Gemini เป็น (สิ่งที่ได้ยินของแต่ละเสียง, คำตอบ) โดยคำตอบเป็น None ถ้าบอทไม่ควรพูด"""
+    heard: dict[int, str] = {}
+    reply_parts: list[str] = []
+    for line in raw_text.splitlines():
+        s = line.strip()
+        match = HEARD_LINE.match(s)
+        if match:
+            index = int(match.group(1) or 1)
+            text = match.group(2).strip()
+            if 1 <= index <= count and text.upper() not in ("", "-", "NONE") and "[IGNORE]" not in text:
+                heard[index] = text
+        elif s:
+            reply_parts.append(REPLY_LINE.sub("", s))
+    reply = " ".join(reply_parts).strip()
+    if not reply or "[IGNORE]" in reply:
+        return heard, None
+    return heard, reply
+
+
+async def generate_voice_reply(guild_id: int, utterances: list[tuple[str, bytes]]) -> str | None:
+    """ส่งเสียงของทุกคนที่เพิ่งพูดจบ (ชื่อ, WAV) ให้ Gemini แล้วคืนคำตอบ หรือ None ถ้าบอทไม่ควรพูด"""
     if ai_client is None:
         return None
 
@@ -308,36 +355,38 @@ async def generate_voice_reply(guild_id: int, speaker_name: str, wav_bytes: byte
         rule_text = (
             "โหมดเรียกชื่อ: ตอบกลับเฉพาะเมื่อคนพูดเรียกชื่อ 'มาสเตอร์บอท', 'บอทมาสเตอร์', "
             "'Master Bot', 'Bot Master' หรือถามตรงมาที่บอทเท่านั้น "
-            "ถ้าไม่ได้เรียกชื่อบอทให้ตอบว่า [IGNORE] เท่านั้น"
+            "ถ้าไม่ได้เรียกชื่อบอทให้ใส่ REPLY เป็น [IGNORE]"
         )
     else:
         rule_text = (
             "โหมดคุยเป็นกลุ่ม: ในห้องมีเพื่อนหลายคนคุยกันอยู่ ชื่อเรียกของคุณคือ 'มาสเตอร์บอท' หรือ 'บอทมาสเตอร์' "
-            "ถ้าเป็นเสียงรบกวน พูดสั้นๆ แค่อุทาน/หัวเราะ หรือเพื่อนกำลังคุยกันเองไม่ได้ชวนบอท ให้ตอบว่า [IGNORE] เท่านั้น "
+            "ถ้าเป็นเสียงรบกวน พูดสั้นๆ แค่อุทาน/หัวเราะ หรือเพื่อนกำลังคุยกันเองไม่ได้ชวนบอท ให้ใส่ REPLY เป็น [IGNORE] "
             "ถ้าเรียกชื่อคุณ ทักบอท ถามคำถาม หรือชวนคุย ให้ตอบโต้กลับเป็นภาษาไทยแบบเพื่อนคุยกันสั้นๆ กระชับ 1-2 ประโยค และเรียกชื่อคนพูดให้ถูกคน"
         )
 
+    speakers = ", ".join(f"เสียงที่ {i} คือ '{name}'" for i, (name, _) in enumerate(utterances, 1))
     prompt_text = (
         f"ประวัติการคุยล่าสุดในห้องเสียง:\n{conversation_context}\n\n"
-        f"ไฟล์เสียงนี้คือเสียงของ '{speaker_name}' ที่เพิ่งพูดในห้องเสียง Discord\n"
+        f"ไฟล์เสียงต่อไปนี้คือสิ่งที่เพื่อนเพิ่งพูดในห้องเสียง Discord เรียงตามลำดับที่พูดจบ: {speakers}\n"
         f"{rule_text}\n"
         f"กติกาสำคัญมาก:\n"
-        f"- ตอบตรงตามสิ่งที่ '{speaker_name}' เพิ่งพูดจริงๆ ในไฟล์เสียงนี้\n"
+        f"- ตอบตรงตามสิ่งที่เพื่อนเพิ่งพูดจริงๆ ในไฟล์เสียง ถ้ามีหลายคนให้ตอบรวมในประโยคเดียวกัน\n"
         f"- ห้ามพูดประโยคเดิมซ้ำกับที่เพิ่งตอบไปในประวัติเด็ดขาด และห้ามบ่นเรื่องไมค์พัง/เสียงแตกซ้ำๆ\n"
-        f"- ถ้าไฟล์เสียงฟังไม่ออกจริงๆ หรือมีแต่เสียงรบกวน ให้ตอบแค่ [IGNORE] เท่านั้น\n"
         f"- ใช้ภาษาไทยธรรมชาติสำหรับพูดออกไมค์ ห้ามใส่ลิงก์ รหัสสุ่ม หรือตัวอักษรภาษาอังกฤษมั่วๆ\n"
         f"- ถ้ามีคนถามข่าวล่าสุด ราคา ผลบอล อัปเดตเกม หรือข้อมูลปัจจุบันที่ไม่มั่นใจ ให้เรียกเครื่องมือ search_web ก่อนตอบ\n\n"
-        f"ถ้าต้องข้ามให้ตอบแค่ [IGNORE] แต่ถ้าจะตอบให้ตอบตามรูปแบบนี้เท่านั้น (2 บรรทัด):\n"
-        f"HEARD: <สิ่งที่ได้ยิน {speaker_name} พูด>\n"
-        f"REPLY: <คำพูดที่จะตอบกลับแบบธรรมชาติ 1-2 ประโยค ห้ามซ้ำกับคำตอบก่อนหน้า>"
+        f"ตอบตามรูปแบบนี้เท่านั้น มี HEARD หนึ่งบรรทัดต่อหนึ่งไฟล์เสียง แล้วปิดท้ายด้วย REPLY:\n"
+        f"HEARD 1: <สิ่งที่ได้ยินในเสียงที่ 1 ถ้าฟังไม่ออกหรือมีแต่เสียงรบกวนให้ใส่ NONE>\n"
+        f"REPLY: <คำพูดที่จะตอบกลับแบบธรรมชาติ 1-2 ประโยค ห้ามซ้ำกับคำตอบก่อนหน้า หรือ [IGNORE] ถ้าไม่ควรตอบ>"
     )
+
+    contents: list = [prompt_text]
+    for i, (name, wav_bytes) in enumerate(utterances, 1):
+        contents.append(f"เสียงที่ {i} ('{name}'):")
+        contents.append(types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"))
 
     response = await ai_client.aio.models.generate_content(
         model=GEMINI_MODEL,
-        contents=[
-            prompt_text,
-            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-        ],
+        contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=current_persona,
             temperature=0.9,
@@ -346,44 +395,35 @@ async def generate_voice_reply(guild_id: int, speaker_name: str, wav_bytes: byte
         ),
     )
 
-    raw_text = (response.text or "").strip()
-    if not raw_text or "[IGNORE]" in raw_text:
-        return None
+    heard, reply_text = parse_voice_response(response.text or "", len(utterances))
 
-    heard_text = ""
-    reply_text = ""
-    for line in raw_text.splitlines():
-        s = line.strip()
-        if s.upper().startswith("HEARD:"):
-            heard_text = s.split(":", 1)[1].strip()
-        elif s.upper().startswith("REPLY:"):
-            reply_text = s.split(":", 1)[1].strip()
-
-    if not reply_text:
-        non_heard = [
-            l.strip() for l in raw_text.splitlines()
-            if l.strip() and not l.strip().upper().startswith("HEARD:")
-        ]
-        reply_text = " ".join(non_heard).replace("REPLY:", "").strip()
-    if not reply_text or "[IGNORE]" in reply_text:
-        return None
-
-    # กันบอทติดลูปพูดประโยคเดิมซ้ำกับ 2 รอบล่าสุด
+    # จำสิ่งที่เพื่อนพูดเสมอ แม้รอบนี้บอทจะไม่ตอบ จะได้ตามเรื่องที่คุยกันทัน
     recent_bot_replies = [
         h.split(":", 1)[1].strip() for h in list(history)[-6:] if h.startswith("มาสเตอร์บอท:")
     ]
+    for i, (name, _) in enumerate(utterances, 1):
+        if i in heard:
+            print(f"[Heard] {name}: {heard[i]}")
+            history.append(f"{name}: {heard[i]}")
+    if reply_text is None:
+        return None
+
+    # กันบอทติดลูปพูดประโยคเดิมซ้ำกับ 2 รอบล่าสุด
     if reply_text in recent_bot_replies:
         print(f"[Voice] ข้ามคำตอบซ้ำ: {reply_text}")
         return None
 
-    print(f"[Heard] {speaker_name}: {heard_text}")
-    history.append(f"{speaker_name}: {heard_text or '[พูดในห้องเสียง]'}")
     history.append(f"มาสเตอร์บอท: {reply_text}")
     return reply_text
 
 
-async def speak_in_voice(vc: discord.VoiceClient, text: str, sink: FriendVoiceSink | None = None):
-    """แปลงข้อความเป็นเสียงพูด (โคลนเสียง F5-TTS ภาษาไทย หรือ Edge-TTS) แล้วเปิดในห้องเสียง"""
+async def speak_in_voice(
+    vc: discord.VoiceClient, text: str, sink: FriendVoiceSink | None = None, interruptible: bool = False
+):
+    """แปลงข้อความเป็นเสียงพูด (โคลนเสียง F5-TTS ภาษาไทย หรือ Edge-TTS) แล้วเปิดในห้องเสียง
+
+    interruptible=True: บอทยังฟังอยู่ตอนพูด และหยุดพูดทันทีเมื่อมีเพื่อนพูดแทรก
+    """
     use_clone = current_tts_mode == "clone" and os.path.exists(REF_AUDIO_PATH)
     suffix = ".wav" if use_clone else ".mp3"
     tmp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
@@ -407,7 +447,8 @@ async def speak_in_voice(vc: discord.VoiceClient, text: str, sink: FriendVoiceSi
             return
 
         if sink is not None:
-            sink.paused = True
+            sink.paused = not interruptible
+            sink.talk_over.clear()
 
         done_event = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -428,7 +469,15 @@ async def speak_in_voice(vc: discord.VoiceClient, text: str, sink: FriendVoiceSi
             volume=1.5,
         )
         vc.play(source, after=after_play)
-        await done_event.wait()
+        while not done_event.is_set():
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=0.05)
+            except asyncio.TimeoutError:
+                if interruptible and sink is not None and sink.someone_talks_over():
+                    print("[Voice] มีเพื่อนพูดแทรก หยุดพูด")
+                    # ห้ามใช้ vc.stop() เพราะของ VoiceRecvClient จะหยุดฟังไปด้วย
+                    vc.stop_playing()
+                    await done_event.wait()
     finally:
         if sink is not None:
             sink.paused = False
@@ -456,20 +505,19 @@ async def voice_monitor_loop(guild_id: int, vc: voice_recv.VoiceRecvClient, sink
             if not utterances:
                 continue
 
-            # ในการคุยเป็นกลุ่ม เลือกตอบคนที่พูดจบล่าสุดและเคลียร์เสียงค้างเก่าออก จะได้ไม่สับสนคิว
-            speaker_name, pcm_bytes = utterances[-1]
             async with voice_locks[guild_id]:
                 try:
                     t0 = time.perf_counter()
-                    wav_bytes = pcm_to_wav_bytes(pcm_bytes)
-                    if wav_bytes is None:
+                    # ส่งเสียงของทุกคนที่พูดจบไปพร้อมกัน จะได้ไม่มีใครถูกข้าม
+                    voices = [(name, pcm_to_wav_bytes(pcm)) for name, pcm in utterances]
+                    voices = [(name, wav) for name, wav in voices if wav is not None]
+                    if not voices:
                         continue
-                    reply_text = await generate_voice_reply(guild_id, speaker_name, wav_bytes)
+                    reply_text = await generate_voice_reply(guild_id, voices)
                     if reply_text:
                         ms = int((time.perf_counter() - t0) * 1000)
-                        print(f"[Voice {ms}ms] ตอบ {speaker_name}: {reply_text}")
-                        await speak_in_voice(vc, reply_text, sink)
-                        sink.clear_buffers()
+                        print(f"[Voice {ms}ms] ตอบ {', '.join(name for name, _ in voices)}: {reply_text}")
+                        await speak_in_voice(vc, reply_text, sink, interruptible=True)
                 except Exception as exc:
                     print(f"[Voice Error] {exc}")
     except asyncio.CancelledError:
