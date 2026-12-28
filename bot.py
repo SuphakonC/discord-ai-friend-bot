@@ -1,0 +1,835 @@
+import array
+import asyncio
+import glob
+import io
+import logging
+import os
+import shutil
+import tempfile
+import time
+import wave
+from collections import defaultdict, deque
+
+import davey
+import discord
+import edge_tts
+import numpy as np
+from ddgs import DDGS
+from discord.ext import commands, voice_recv
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+load_dotenv()
+
+
+def find_ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    pattern = os.path.join(
+        local_app, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "*", "bin", "ffmpeg.exe"
+    )
+    matches = glob.glob(pattern)
+    if matches:
+        return matches[0]
+    return "ffmpeg"
+
+
+FFMPEG_PATH = find_ffmpeg()
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_LEARN_MODEL = os.getenv("GEMINI_LEARN_MODEL", "gemini-3.5-flash")
+DEFAULT_VOICE = os.getenv("TTS_VOICE", "th-TH-NiwatNeural")  # ผู้ชาย: th-TH-NiwatNeural | ผู้หญิง: th-TH-PremwadeeNeural
+OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
+OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PERSONA_FILE = os.path.join(BASE_DIR, "persona.txt")
+REF_AUDIO_PATH = os.path.join(BASE_DIR, "my_voice_ref.wav")
+REF_TEXT_PATH = os.path.join(BASE_DIR, "my_voice_ref.txt")
+
+DEFAULT_PERSONA = (
+    "คุณคือ 'มาสเตอร์บอท' (หรือ บอทมาสเตอร์) เพื่อนที่ทำหน้าที่เป็นตัวแทนเจ้าของห้อง "
+    "เข้าไปคุยเล่นกับเพื่อนๆ ใน Discord พูดจาเป็นธรรมชาติเหมือนเพื่อนสนิท ไม่แข็ง ไม่ทางการ "
+    "ตอบเป็นภาษาไทยเท่านั้น สั้นกระชับ 1-2 ประโยคเหมาะกับการพูดในไมค์ ไม่ใส่สัญลักษณ์มาร์กดาวน์หรืออีโมจิ"
+)
+
+
+def load_persona_from_file() -> str:
+    if os.path.exists(PERSONA_FILE):
+        try:
+            with open(PERSONA_FILE, "r", encoding="utf-8") as f:
+                text = f.read().strip()
+                if text:
+                    return text
+        except OSError:
+            pass
+    return DEFAULT_PERSONA
+
+# พารามิเตอร์เสียง PCM จาก Discord (48kHz, 16-bit, Stereo = 192,000 bytes/วินาที)
+SAMPLE_RATE = 48000
+CHANNELS = 2
+SAMPLE_WIDTH = 2
+BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH
+MIN_SPEECH_SECONDS = 0.55
+SILENCE_TRIGGER_SECONDS = 0.70
+MAX_BUFFER_SECONDS = 12.0
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.voice_states = True
+
+bot = commands.Bot(command_prefix="!", intents=intents, owner_id=OWNER_ID)
+ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+# เก็บประวัติการคุยแยกตามห้อง (สูงสุด 40 ข้อความล่าสุด)
+channel_histories: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=40))
+auto_chat_channels: set[int] = set()
+current_persona: str = load_persona_from_file()
+current_voice: str = DEFAULT_VOICE
+current_tts_mode: str = "clone" if os.path.exists(REF_AUDIO_PATH) else "edge"
+_f5_tts = None
+_f5_ref_text: str = ""
+_f5_lock = asyncio.Lock()
+
+
+def _load_f5_sync():
+    global _f5_tts, _f5_ref_text
+    if _f5_tts is not None:
+        return _f5_tts
+    from f5_tts_th.tts import TTS
+
+    if os.path.exists(REF_TEXT_PATH):
+        with open(REF_TEXT_PATH, "r", encoding="utf-8") as f:
+            _f5_ref_text = f.read().strip()
+    print("[F5-TTS] กำลังโหลดโมเดลโคลนเสียงภาษาไทยลงการ์ดจอ...")
+    _f5_tts = TTS(model="v1")
+    print("[F5-TTS] โหลดโมเดลโคลนเสียงพร้อมใช้งานแล้ว!")
+    return _f5_tts
+
+
+def _synthesize_clone_sync(text: str, out_wav: str) -> None:
+    import soundfile as sf
+
+    tts = _load_f5_sync()
+    wav = tts.infer(
+        ref_audio=REF_AUDIO_PATH,
+        ref_text=_f5_ref_text,
+        gen_text=text,
+        step=16,
+        speed=1.0,
+    )
+    sf.write(out_wav, wav, 24000)
+
+# จัดการสถานะห้องเสียงแยกตามเซิร์ฟเวอร์ (guild_id)
+voice_sinks: dict[int, "FriendVoiceSink"] = {}
+voice_tasks: dict[int, asyncio.Task] = {}
+voice_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+# โหมดการฟังในห้องเสียง: "group" (ร่วมวงคุยฉลาด), "wake" (ตอบเฉพาะตอนเรียกบอท), "tts" (พูดเฉพาะที่เจ้าของพิมพ์)
+voice_listen_mode: dict[int, str] = defaultdict(lambda: "group")
+# ช่องแชทที่ผูกไว้สำหรับโหมด !mode tts (เจ้าของพิมพ์อะไร บอทพูดตามนั้นทันที)
+tts_text_channels: dict[int, int] = {}
+# ล็อกให้ฟังเฉพาะ user_id ที่เลือก (None = ฟังทุกคน)
+voice_focus_user: dict[int, int | None] = {}
+
+
+def pcm_to_wav_bytes(pcm_data: bytes) -> bytes | None:
+    """แปลงเสียง 48kHz Stereo -> 16kHz Mono WAV แบบเฉลี่ยสัญญาณลดเสียงแตก (และข้ามถ้าเป็นแค่ความเงียบ)"""
+    # 16kHz mono จาก 48kHz stereo = 3 เฟรมสเตอริโอ (6 int16 = 12 bytes) ต่อ 1 sample
+    usable = len(pcm_data) - (len(pcm_data) % 12)
+    if usable < 1200:
+        return None
+    samples = np.frombuffer(pcm_data[:usable], dtype=np.int16)
+    mono_16k = samples.reshape(-1, 6).mean(axis=1)
+    # ตรวจระดับความดัง RMS เพื่อข้ามเสียงเงียบหรือเสียงรบกวนเบาๆ
+    rms = float(np.sqrt(np.mean(mono_16k * mono_16k)))
+    if rms < 180.0:
+        return None
+    mono_int16 = np.clip(mono_16k, -32768, 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(SAMPLE_WIDTH)
+        wf.setframerate(16000)
+        wf.writeframes(mono_int16.tobytes())
+    return buf.getvalue()
+
+
+class FriendVoiceSink(voice_recv.AudioSink):
+    """ดักฟังเสียงพูดของเพื่อนแต่ละคนในห้อง Voice Channel (รองรับ DAVE E2EE)"""
+
+    def __init__(self, vc: voice_recv.VoiceRecvClient):
+        super().__init__()
+        self.vc = vc
+        self.buffers: dict[int, bytearray] = defaultdict(bytearray)
+        self.decoders: dict[int, discord.opus.Decoder] = {}
+        self.user_names: dict[int, str] = {}
+        self.last_spoke: dict[int, float] = {}
+        self.paused: bool = False
+
+    def wants_opus(self) -> bool:
+        return True  # รับ Opus ดิบเพื่อถอดรหัส DAVE E2EE และกัน Router แครช
+
+    def write(self, user, data: voice_recv.VoiceData):
+        if self.paused or user is None or getattr(user, "bot", False):
+            return
+        opus_data = data.opus
+        if not opus_data:
+            return
+
+        uid = user.id
+
+        # ถ้าเจ้าของล็อกให้ฟังเฉพาะคนใดคนหนึ่ง ให้ข้ามเสียงคนอื่น
+        focus_uid = voice_focus_user.get(self.vc.guild.id)
+        if focus_uid is not None and uid != focus_uid:
+            return
+
+        # ถอดรหัส DAVE E2EE ถ้า Discord เปิดใช้งานในห้องเสียงนี้
+        conn = getattr(self.vc, "_connection", None)
+        dave_session = getattr(conn, "dave_session", None)
+        if dave_session is not None:
+            try:
+                opus_data = dave_session.decrypt(uid, davey.MediaType.audio, opus_data)
+            except Exception:
+                # ถ้าเฟรมยังไม่เข้ารหัสหรือถอดไม่ได้ ข้ามเฟรมนี้ไปก่อน
+                pass
+
+        # แปลง Opus -> PCM 48kHz Stereo
+        decoder = self.decoders.get(uid)
+        if decoder is None:
+            decoder = discord.opus.Decoder()
+            self.decoders[uid] = decoder
+
+        try:
+            pcm = decoder.decode(opus_data, fec=False)
+        except Exception:
+            return
+
+        if not pcm:
+            return
+
+        self.user_names[uid] = getattr(user, "display_name", str(user))
+        buf = self.buffers[uid]
+        if len(buf) < int(BYTES_PER_SECOND * MAX_BUFFER_SECONDS):
+            buf.extend(pcm)
+        self.last_spoke[uid] = time.monotonic()
+
+    def pop_ready_utterances(self) -> list[tuple[str, bytes]]:
+        """ดึงเสียงของเพื่อนที่พูดจบแล้ว (เงียบเกิน SILENCE_TRIGGER_SECONDS)"""
+        now = time.monotonic()
+        ready: list[tuple[str, bytes]] = []
+
+        for uid in list(self.buffers.keys()):
+            last_t = self.last_spoke.get(uid, 0.0)
+            buf = self.buffers[uid]
+            if not buf:
+                continue
+
+            silence_elapsed = now - last_t
+            duration = len(buf) / BYTES_PER_SECOND
+
+            if silence_elapsed >= SILENCE_TRIGGER_SECONDS:
+                pcm_bytes = bytes(buf)
+                self.buffers[uid].clear()
+                if duration >= MIN_SPEECH_SECONDS:
+                    ready.append((self.user_names.get(uid, "เพื่อน"), pcm_bytes))
+
+        return ready
+
+    def clear_buffers(self):
+        self.buffers.clear()
+        self.last_spoke.clear()
+
+    def cleanup(self):
+        self.buffers.clear()
+        self.decoders.clear()
+        self.last_spoke.clear()
+
+
+def search_web(query: str) -> str:
+    """ค้นหาข้อมูลล่าสุดจากอินเทอร์เน็ต ใช้เฉพาะตอนต้องหาข่าวใหม่ ราคา ผลกีฬา อัปเดตเกม หรือข้อมูลปัจจุบัน"""
+    try:
+        print(f"[WebSearch] กำลังค้นหา: {query}")
+        results = DDGS().text(query, region="th-th", max_results=4)
+        if not results:
+            return "ไม่พบข้อมูลจากเว็บ"
+        lines = []
+        for r in results:
+            title = r.get("title", "")
+            body = r.get("body", "")[:180]
+            lines.append(f"- {title}: {body}")
+        return "\n".join(lines)
+    except Exception as exc:
+        print(f"[WebSearch Error] {exc}")
+        return f"ค้นหาเว็บไม่สำเร็จ: {exc}"
+
+
+async def generate_text_reply(context_id: int, author_name: str, user_text: str) -> str:
+    if ai_client is None:
+        return "ยังไม่ได้ตั้งค่า GEMINI_API_KEY ในไฟล์ .env ครับ"
+
+    history = channel_histories[context_id]
+    history.append(f"{author_name}: {user_text}")
+    conversation_context = "\n".join(history)
+
+    prompt = (
+        f"ประวัติการคุยล่าสุด:\n{conversation_context}\n\n"
+        f"ตอบกลับข้อความล่าสุดของ {author_name} เป็นภาษาไทยแบบสั้นกระชับ "
+        f"(ถ้าเป็นคำถามข้อมูลล่าสุด ข่าว ราคา ผลกีฬา หรือเรื่องที่ไม่มั่นใจ ให้เรียกใช้ search_web ก่อนตอบ):"
+    )
+
+    response = await ai_client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=current_persona,
+            temperature=0.8,
+            tools=[search_web],
+        ),
+    )
+
+    reply_text = (response.text or "ขอโทษทีครับ ตอนนี้คิดคำตอบไม่ออกเลย").strip()
+    history.append(f"มาสเตอร์บอท: {reply_text}")
+    return reply_text
+
+
+async def generate_voice_reply(guild_id: int, speaker_name: str, wav_bytes: bytes) -> str | None:
+    if ai_client is None:
+        return None
+
+    history = channel_histories[guild_id]
+    conversation_context = "\n".join(history) if history else "(ยังไม่มีประวัติการคุย)"
+    mode = voice_listen_mode.get(guild_id, "group")
+
+    if mode == "wake":
+        rule_text = (
+            "โหมดเรียกชื่อ: ตอบกลับเฉพาะเมื่อคนพูดเรียกชื่อ 'มาสเตอร์บอท', 'บอทมาสเตอร์', "
+            "'Master Bot', 'Bot Master' หรือถามตรงมาที่บอทเท่านั้น "
+            "ถ้าไม่ได้เรียกชื่อบอทให้ตอบว่า [IGNORE] เท่านั้น"
+        )
+    else:
+        rule_text = (
+            "โหมดคุยเป็นกลุ่ม: ในห้องมีเพื่อนหลายคนคุยกันอยู่ ชื่อเรียกของคุณคือ 'มาสเตอร์บอท' หรือ 'บอทมาสเตอร์' "
+            "ถ้าเป็นเสียงรบกวน พูดสั้นๆ แค่อุทาน/หัวเราะ หรือเพื่อนกำลังคุยกันเองไม่ได้ชวนบอท ให้ตอบว่า [IGNORE] เท่านั้น "
+            "ถ้าเรียกชื่อคุณ ทักบอท ถามคำถาม หรือชวนคุย ให้ตอบโต้กลับเป็นภาษาไทยแบบเพื่อนคุยกันสั้นๆ กระชับ 1-2 ประโยค และเรียกชื่อคนพูดให้ถูกคน"
+        )
+
+    prompt_text = (
+        f"ประวัติการคุยล่าสุดในห้องเสียง:\n{conversation_context}\n\n"
+        f"ไฟล์เสียงนี้คือเสียงของ '{speaker_name}' ที่เพิ่งพูดในห้องเสียง Discord\n"
+        f"{rule_text}\n"
+        f"กติกาสำคัญมาก:\n"
+        f"- ตอบตรงตามสิ่งที่ '{speaker_name}' เพิ่งพูดจริงๆ ในไฟล์เสียงนี้\n"
+        f"- ห้ามพูดประโยคเดิมซ้ำกับที่เพิ่งตอบไปในประวัติเด็ดขาด และห้ามบ่นเรื่องไมค์พัง/เสียงแตกซ้ำๆ\n"
+        f"- ถ้าไฟล์เสียงฟังไม่ออกจริงๆ หรือมีแต่เสียงรบกวน ให้ตอบแค่ [IGNORE] เท่านั้น\n"
+        f"- ใช้ภาษาไทยธรรมชาติสำหรับพูดออกไมค์ ห้ามใส่ลิงก์ รหัสสุ่ม หรือตัวอักษรภาษาอังกฤษมั่วๆ\n"
+        f"- ถ้ามีคนถามข่าวล่าสุด ราคา ผลบอล อัปเดตเกม หรือข้อมูลปัจจุบันที่ไม่มั่นใจ ให้เรียกเครื่องมือ search_web ก่อนตอบ\n\n"
+        f"ถ้าต้องข้ามให้ตอบแค่ [IGNORE] แต่ถ้าจะตอบให้ตอบตามรูปแบบนี้เท่านั้น (2 บรรทัด):\n"
+        f"HEARD: <สิ่งที่ได้ยิน {speaker_name} พูด>\n"
+        f"REPLY: <คำพูดที่จะตอบกลับแบบธรรมชาติ 1-2 ประโยค ห้ามซ้ำกับคำตอบก่อนหน้า>"
+    )
+
+    response = await ai_client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=[
+            prompt_text,
+            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction=current_persona,
+            temperature=0.9,
+            max_output_tokens=512,
+            tools=[search_web],
+        ),
+    )
+
+    raw_text = (response.text or "").strip()
+    if not raw_text or "[IGNORE]" in raw_text:
+        return None
+
+    heard_text = ""
+    reply_text = ""
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if s.upper().startswith("HEARD:"):
+            heard_text = s.split(":", 1)[1].strip()
+        elif s.upper().startswith("REPLY:"):
+            reply_text = s.split(":", 1)[1].strip()
+
+    if not reply_text:
+        non_heard = [
+            l.strip() for l in raw_text.splitlines()
+            if l.strip() and not l.strip().upper().startswith("HEARD:")
+        ]
+        reply_text = " ".join(non_heard).replace("REPLY:", "").strip()
+    if not reply_text or "[IGNORE]" in reply_text:
+        return None
+
+    # กันบอทติดลูปพูดประโยคเดิมซ้ำกับ 2 รอบล่าสุด
+    recent_bot_replies = [
+        h.split(":", 1)[1].strip() for h in list(history)[-6:] if h.startswith("มาสเตอร์บอท:")
+    ]
+    if reply_text in recent_bot_replies:
+        print(f"[Voice] ข้ามคำตอบซ้ำ: {reply_text}")
+        return None
+
+    print(f"[Heard] {speaker_name}: {heard_text}")
+    history.append(f"{speaker_name}: {heard_text or '[พูดในห้องเสียง]'}")
+    history.append(f"มาสเตอร์บอท: {reply_text}")
+    return reply_text
+
+
+async def speak_in_voice(vc: discord.VoiceClient, text: str, sink: FriendVoiceSink | None = None):
+    """แปลงข้อความเป็นเสียงพูด (โคลนเสียง F5-TTS ภาษาไทย หรือ Edge-TTS) แล้วเปิดในห้องเสียง"""
+    use_clone = current_tts_mode == "clone" and os.path.exists(REF_AUDIO_PATH)
+    suffix = ".wav" if use_clone else ".mp3"
+    tmp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    tmp_path = tmp_file.name
+    tmp_file.close()
+
+    try:
+        if use_clone:
+            try:
+                async with _f5_lock:
+                    await asyncio.to_thread(_synthesize_clone_sync, text, tmp_path)
+            except Exception as exc:
+                print(f"[F5-TTS Error] fallback เป็น Edge-TTS: {exc}")
+                use_clone = False
+
+        if not use_clone:
+            communicate = edge_tts.Communicate(text, voice=current_voice)
+            await communicate.save(tmp_path)
+
+        if not vc.is_connected():
+            return
+
+        if sink is not None:
+            sink.paused = True
+
+        done_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def after_play(err):
+            if err:
+                print(f"[TTS Play Error] {err}")
+            loop.call_soon_threadsafe(done_event.set)
+
+        conn = getattr(vc, "_connection", None)
+        dave = getattr(conn, "dave_session", None)
+        print(
+            f"[TTS:{'clone' if use_clone else 'edge'}] size={os.path.getsize(tmp_path)}B "
+            f"mode={getattr(conn, 'mode', None)} dave_ready={getattr(dave, 'ready', None)} text={text[:40]}"
+        )
+        source = discord.PCMVolumeTransformer(
+            discord.FFmpegPCMAudio(tmp_path, executable=FFMPEG_PATH),
+            volume=1.5,
+        )
+        vc.play(source, after=after_play)
+        await done_event.wait()
+    finally:
+        if sink is not None:
+            sink.paused = False
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+async def voice_monitor_loop(guild_id: int, vc: voice_recv.VoiceRecvClient, sink: FriendVoiceSink, text_channel):
+    """วนตรวจจับเมื่อเพื่อนพูดจบ แล้วส่งให้ Gemini คิดคำตอบและพูดกลับอย่างรวดเร็ว"""
+    try:
+        while vc.is_connected():
+            await asyncio.sleep(0.15)
+            if vc.is_playing():
+                continue
+
+            # ถ้าอยู่ในโหมด tts ให้ข้ามการฟังเสียงเพื่อนในห้อง (พูดเฉพาะที่เจ้าของพิมพ์)
+            if voice_listen_mode.get(guild_id, "group") == "tts":
+                sink.clear_buffers()
+                continue
+
+            utterances = sink.pop_ready_utterances()
+            if not utterances:
+                continue
+
+            # ในการคุยเป็นกลุ่ม เลือกตอบคนที่พูดจบล่าสุดและเคลียร์เสียงค้างเก่าออก จะได้ไม่สับสนคิว
+            speaker_name, pcm_bytes = utterances[-1]
+            async with voice_locks[guild_id]:
+                try:
+                    t0 = time.perf_counter()
+                    wav_bytes = pcm_to_wav_bytes(pcm_bytes)
+                    if wav_bytes is None:
+                        continue
+                    reply_text = await generate_voice_reply(guild_id, speaker_name, wav_bytes)
+                    if reply_text:
+                        ms = int((time.perf_counter() - t0) * 1000)
+                        print(f"[Voice {ms}ms] ตอบ {speaker_name}: {reply_text}")
+                        await speak_in_voice(vc, reply_text, sink)
+                        sink.clear_buffers()
+                except Exception as exc:
+                    print(f"[Voice Error] {exc}")
+    except asyncio.CancelledError:
+        pass
+
+
+@bot.event
+async def on_ready():
+    print(f"บอทเพื่อน AI (รองรับห้องเสียง) ออนไลน์แล้วในชื่อ: {bot.user} | TTS={current_tts_mode} | FFmpeg: {FFMPEG_PATH}")
+    if current_tts_mode == "clone":
+        asyncio.create_task(asyncio.to_thread(_load_f5_sync))
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    if isinstance(error, commands.NotOwner):
+        await ctx.send("คำสั่งนี้เฉพาะเจ้าของบอทเท่านั้นที่สั่งได้ครับ")
+        return
+    if isinstance(error, commands.CommandNotFound):
+        return
+    raise error
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+
+    if message.content.startswith("!"):
+        await bot.process_commands(message)
+        return
+
+    # โหมด !mode tts: ถ้าเจ้าของบอทพิมพ์ในช่องที่เปิดไว้ บอทจะพูดตามข้อความนั้นในห้องเสียงทันที
+    if (
+        message.guild is not None
+        and voice_listen_mode.get(message.guild.id) == "tts"
+        and tts_text_channels.get(message.guild.id) == message.channel.id
+    ):
+        is_owner = await bot.is_owner(message.author)
+        if is_owner:
+            text_to_speak = message.clean_content.strip()
+            vc = message.guild.voice_client
+            if text_to_speak and vc is not None and vc.is_connected():
+                sink = voice_sinks.get(message.guild.id)
+                async with voice_locks[message.guild.id]:
+                    await speak_in_voice(vc, text_to_speak, sink)
+            return
+
+    is_mentioned = bot.user is not None and bot.user in message.mentions
+    is_reply_to_bot = (
+        message.reference is not None
+        and isinstance(message.reference.resolved, discord.Message)
+        and bot.user is not None
+        and message.reference.resolved.author.id == bot.user.id
+    )
+    is_auto_channel = message.channel.id in auto_chat_channels
+
+    if not (is_mentioned or is_reply_to_bot or is_auto_channel):
+        return
+
+    cleaned_text = message.content
+    if bot.user is not None:
+        cleaned_text = (
+            cleaned_text.replace(f"<@{bot.user.id}>", "")
+            .replace(f"<@!{bot.user.id}>", "")
+            .strip()
+        )
+    if not cleaned_text:
+        cleaned_text = "ทักทายหน่อย"
+
+    async with message.channel.typing():
+        try:
+            reply = await generate_text_reply(
+                message.channel.id, message.author.display_name, cleaned_text
+            )
+        except Exception as exc:
+            reply = f"เกิดข้อผิดพลาดตอนเชื่อมต่อ AI ครับ: {exc}"
+
+    for i in range(0, len(reply), 1900):
+        await message.reply(reply[i : i + 1900], mention_author=False)
+
+
+@bot.command(name="join")
+@commands.is_owner()
+async def join_voice(ctx: commands.Context):
+    """เรียกบอทเข้าห้องเสียง Voice Channel ที่คุณอยู่"""
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.send("กรุณาเข้าห้องเสียง (Voice Channel) ก่อนแล้วค่อยพิมพ์ `!join` ครับ")
+        return
+
+    channel = ctx.author.voice.channel
+    guild_id = ctx.guild.id
+
+    if ctx.voice_client is not None:
+        await ctx.voice_client.disconnect(force=True)
+
+    vc: voice_recv.VoiceRecvClient = await channel.connect(cls=voice_recv.VoiceRecvClient)
+    sink = FriendVoiceSink(vc)
+    vc.listen(sink)
+
+    # รอให้การจับมือเข้ารหัส DAVE E2EE พร้อม (สูงสุด 3 วินาที)
+    conn = getattr(vc, "_connection", None)
+    for _ in range(30):
+        dave = getattr(conn, "dave_session", None)
+        if dave is not None and getattr(dave, "ready", False):
+            break
+        await asyncio.sleep(0.1)
+
+    voice_sinks[guild_id] = sink
+    if guild_id in voice_tasks:
+        voice_tasks[guild_id].cancel()
+    voice_tasks[guild_id] = asyncio.create_task(
+        voice_monitor_loop(guild_id, vc, sink, ctx.channel)
+    )
+
+    await ctx.send(f"เข้าห้องเสียง **{channel.name}** แล้วครับ! เพื่อนๆ พูดคุยได้เลย")
+    async with voice_locks[guild_id]:
+        await speak_in_voice(vc, "หวัดดีครับ เข้ามาอยู่เป็นเพื่อนคุยแล้วนะ มีอะไรคุยกันได้เลย", sink)
+        sink.clear_buffers()
+
+
+@bot.command(name="leave")
+@commands.is_owner()
+async def leave_voice(ctx: commands.Context):
+    """สั่งบอทออกจากห้องเสียง"""
+    guild_id = ctx.guild.id
+    if guild_id in voice_tasks:
+        voice_tasks.pop(guild_id).cancel()
+    if guild_id in voice_sinks:
+        voice_sinks.pop(guild_id).cleanup()
+
+    if ctx.voice_client is not None:
+        await ctx.voice_client.disconnect(force=True)
+        await ctx.send("ออกจากห้องเสียงเรียบร้อยครับ")
+    else:
+        await ctx.send("ตอนนี้บอทยังไม่ได้อยู่ในห้องเสียงครับ")
+
+
+@bot.command(name="say")
+@commands.is_owner()
+async def say_voice(ctx: commands.Context, *, text: str):
+    """สั่งให้บอทพูดข้อความที่ต้องการในห้องเสียงทันที"""
+    vc = ctx.voice_client
+    if vc is None or not vc.is_connected():
+        await ctx.send("บอทยังไม่ได้เข้าห้องเสียงครับ พิมพ์ `!join` ก่อนนะ")
+        return
+
+    sink = voice_sinks.get(ctx.guild.id)
+    async with voice_locks[ctx.guild.id]:
+        await speak_in_voice(vc, text, sink)
+
+
+@bot.command(name="voice")
+@commands.is_owner()
+async def change_voice(ctx: commands.Context, gender: str = ""):
+    """เปลี่ยนเสียงพูด: !voice clone (เสียงโคลนของคุณ), !voice ชาย หรือ !voice หญิง"""
+    global current_voice, current_tts_mode
+    g = gender.lower().strip()
+    if g in ("clone", "โคลน", "ผม", "ฉัน", "me"):
+        if not os.path.exists(REF_AUDIO_PATH):
+            await ctx.send("ยังไม่พบไฟล์เสียงต้นแบบ `my_voice_ref.wav` ครับ")
+            return
+        current_tts_mode = "clone"
+        await ctx.send("เปลี่ยนเป็น **เสียงโคลนของคุณ (F5-TTS ภาษาไทย)** แล้วครับ!")
+    elif g in ("หญิง", "female", "f"):
+        current_tts_mode = "edge"
+        current_voice = "th-TH-PremwadeeNeural"
+        await ctx.send("เปลี่ยนเป็นเสียงผู้หญิงภาษาไทย (`Edge-TTS`) แล้วครับ")
+    elif g in ("ชาย", "male", "m"):
+        current_tts_mode = "edge"
+        current_voice = "th-TH-NiwatNeural"
+        await ctx.send("เปลี่ยนเป็นเสียงผู้ชายภาษาไทย (`Edge-TTS`) แล้วครับ")
+    else:
+        await ctx.send(
+            f"โหมดเสียงปัจจุบัน: `{current_tts_mode}` — ใช้ `!voice clone` (เสียงของคุณ), `!voice ชาย` หรือ `!voice หญิง` ครับ"
+        )
+
+
+@bot.command(name="auto")
+@commands.is_owner()
+async def toggle_auto(ctx: commands.Context):
+    """เปิด/ปิดโหมดคุยแชทข้อความอัตโนมัติในห้องนี้โดยไม่ต้องแท็กบอท"""
+    channel_id = ctx.channel.id
+    if channel_id in auto_chat_channels:
+        auto_chat_channels.remove(channel_id)
+        await ctx.send("ปิดโหมดคุยอัตโนมัติในห้องนี้แล้วครับ")
+    else:
+        auto_chat_channels.add(channel_id)
+        await ctx.send("เปิดโหมดคุยอัตโนมัติในห้องนี้แล้วครับ พิมพ์คุยได้เลยไม่ต้องแท็ก")
+
+
+@bot.command(name="persona")
+@commands.is_owner()
+async def set_persona(ctx: commands.Context, *, instruction: str):
+    """เปลี่ยนบุคลิกหรือสั่งบทบาทให้บอท"""
+    global current_persona
+    current_persona = instruction
+    await ctx.send(f"อัปเดตบุคลิกบอทเรียบร้อยครับ:\n> {instruction}")
+
+
+@bot.command(name="teach")
+@commands.is_owner()
+async def teach_style(ctx: commands.Context, *, pair: str):
+    """เทรนสไตล์การตอบเพิ่มถาวร: !teach สิ่งที่เพื่อนพูด | คำตอบสไตล์คุณ"""
+    global current_persona
+    if "|" not in pair:
+        await ctx.send("รูปแบบคำสั่ง: `!teach สิ่งที่เพื่อนพูด | คำตอบสไตล์คุณ` ครับ (คั่นด้วยเครื่องหมาย `|`)")
+        return
+    friend_line, reply_line = [part.strip() for part in pair.split("|", 1)]
+    if not friend_line or not reply_line:
+        await ctx.send("กรุณาใส่ทั้งฝั่งเพื่อนพูดและคำตอบสไตล์คุณครับ")
+        return
+
+    entry = f"\nเพื่อน: {friend_line}\nตอบ: {reply_line}\n"
+    with open(PERSONA_FILE, "a", encoding="utf-8") as f:
+        f.write(entry)
+    current_persona = load_persona_from_file()
+    await ctx.send(f"จำสไตล์นี้ลง `persona.txt` แล้วครับ!\n> เพื่อน: {friend_line}\n> ตอบ: {reply_line}")
+
+
+@bot.command(name="learn")
+@commands.is_owner()
+async def learn_from_channel(ctx: commands.Context, limit: int = 150):
+    """ดึงประวัติแชทของเจ้าของบอทในห้องนี้มาวิเคราะห์สไตล์การพูดแล้วบันทึกลง persona.txt อัตโนมัติ"""
+    global current_persona
+    if ai_client is None:
+        await ctx.send("ยังไม่ได้ตั้งค่า GEMINI_API_KEY ครับ")
+        return
+
+    limit = max(20, min(limit, 500))
+    status_msg = await ctx.send(f"กำลังอ่านประวัติแชทล่าสุด {limit} ข้อความในห้องนี้เพื่อเรียนรู้สไตล์การพูดของคุณครับ...")
+
+    owner_id = ctx.author.id
+    messages = [m async for m in ctx.channel.history(limit=limit, oldest_first=True)]
+
+    samples: list[str] = []
+    owner_count = 0
+    for idx, msg in enumerate(messages):
+        if msg.author.bot or msg.content.startswith("!"):
+            continue
+        text = msg.content.strip()
+        if not text:
+            continue
+        if msg.author.id == owner_id:
+            owner_count += 1
+            # เก็บข้อความก่อนหน้าของเพื่อนไว้เป็นบริบทด้วยถ้ามี
+            if idx > 0:
+                prev = messages[idx - 1]
+                if not prev.author.bot and prev.author.id != owner_id and prev.content.strip():
+                    samples.append(f"เพื่อน ({prev.author.display_name}): {prev.content.strip()}")
+            samples.append(f"เจ้าของ: {text}")
+
+    if owner_count < 3:
+        await status_msg.edit(content="เจอข้อความของคุณในห้องนี้น้อยเกินไปครับ ลองไปพิมพ์ `!learn` ในห้องที่คุณคุยกับเพื่อนบ่อยๆ ดูนะ")
+        return
+
+    sample_block = "\n".join(samples[-120:])
+    analyze_prompt = (
+        "ด้านล่างนี้คือประวัติแชทจริงของ 'เจ้าของ' ที่คุยกับเพื่อนใน Discord\n"
+        "จงวิเคราะห์สไตล์การพูด คำติดปาก น้ำเสียง จังหวะการพิมพ์/พูด และอารมณ์ขันของ 'เจ้าของ' "
+        "แล้วเขียนเป็นไฟล์ System Prompt ภาษาไทยสำหรับบอทชื่อ 'มาสเตอร์บอท' ที่จะสวมบทบาทคุยแทนเจ้าของในห้องเสียง Discord\n\n"
+        "โครงสร้างที่ต้องส่งกลับมา (ภาษาไทยทั้งหมด):\n"
+        "[บุคลิกหลัก]\n"
+        "(สรุปนิสัยและวิธีพูดของเจ้าของ ห้ามพูดว่าตัวเองเป็น AI ตอบสั้นกระชับ 1-2 ประโยคเหมาะกับพูดในไมค์ ห้ามใส่มาร์กดาวน์ อีโมจิ ลิงก์ รหัสห้อง หรือคำพิมพ์ผิดภาษาอังกฤษเช่น fuk/Qr/kfkdsjff)\n\n"
+        "[สไตล์การพูดและคำติดปาก]\n"
+        "(ลิสต์คำติดปากภาษาไทยและน้ำเสียงที่เจ้าของใช้พูดจริง ห้ามใส่คำสบถภาษาอังกฤษหรือแป้นพิมพ์มั่ว)\n\n"
+        "[ตัวอย่างบทสนทนา (Few-Shot เทรนสไตล์)]\n"
+        "(สร้างตัวอย่าง 6-8 คู่ ในรูปแบบ เพื่อน: ... / ตอบ: ... เป็นภาษาไทยพูดธรรมชาติสำหรับออกเสียงในไมค์)\n\n"
+        f"ประวัติแชทจริง:\n{sample_block}"
+    )
+
+    try:
+        resp = await ai_client.aio.models.generate_content(
+            model=GEMINI_LEARN_MODEL,
+            contents=analyze_prompt,
+            config=types.GenerateContentConfig(temperature=0.6),
+        )
+        learned = (resp.text or "").strip()
+        if not learned:
+            await status_msg.edit(content="วิเคราะห์ไม่สำเร็จครับ ลองใหม่อีกครั้งนะ")
+            return
+
+        with open(PERSONA_FILE, "w", encoding="utf-8") as f:
+            f.write(learned + "\n")
+        current_persona = learned
+        await status_msg.edit(
+            content=f"เรียนรู้สไตล์จากข้อความของคุณ {owner_count} ข้อความ และอัปเดตลง `persona.txt` เรียบร้อยแล้วครับ! ลองคุยดูได้เลย"
+        )
+    except Exception as exc:
+        await status_msg.edit(content=f"เกิดข้อผิดพลาดตอนวิเคราะห์แชทครับ: {exc}")
+
+
+@bot.command(name="reload")
+@commands.is_owner()
+async def reload_persona(ctx: commands.Context):
+    """โหลดไฟล์ persona.txt ใหม่โดยไม่ต้องรีสตาร์ทบอท"""
+    global current_persona
+    current_persona = load_persona_from_file()
+    await ctx.send("โหลดโปรไฟล์สไตล์การพูดจาก `persona.txt` ใหม่เรียบร้อยแล้วครับ!")
+
+
+@bot.command(name="mode")
+@commands.is_owner()
+async def set_voice_mode(ctx: commands.Context, mode: str = ""):
+    """สลับโหมดห้องเสียง: !mode group (ร่วมวงคุย), !mode wake (ตอบตอนเรียกชื่อ), !mode tts (พูดเฉพาะที่เจ้าของพิมพ์)"""
+    m = mode.lower().strip()
+    if m in ("tts", "type", "พิมพ์", "say"):
+        voice_listen_mode[ctx.guild.id] = "tts"
+        tts_text_channels[ctx.guild.id] = ctx.channel.id
+        sink = voice_sinks.get(ctx.guild.id)
+        if sink:
+            sink.clear_buffers()
+        await ctx.send(
+            "เปลี่ยนเป็น **โหมดพิมพ์ให้พูด (`tts`)** แล้วครับ! — "
+            "บอทจะไม่ฟัง/ไม่ตอบเพื่อนเอง แต่จะพูดด้วยเสียงของคุณตามทุกข้อความที่คุณพิมพ์ในห้องแชทนี้ทันที (พิมพ์ `!mode group` เพื่อกลับโหมด AI)"
+        )
+    elif m in ("wake", "เรียก"):
+        voice_listen_mode[ctx.guild.id] = "wake"
+        await ctx.send("เปลี่ยนเป็น **โหมดเรียกชื่อ (`wake`)** แล้วครับ — เรียก **มาสเตอร์บอท** หรือ **บอทมาสเตอร์** เพื่อคุยได้เลย!")
+    elif m in ("group", "all", "กลุ่ม"):
+        voice_listen_mode[ctx.guild.id] = "group"
+        await ctx.send("เปลี่ยนเป็น **โหมดคุยเป็นกลุ่ม (`group`)** แล้วครับ — บอทจะร่วมวงคุยอัตโนมัติและข้ามตอนเพื่อนคุยกันเอง")
+    else:
+        cur = voice_listen_mode.get(ctx.guild.id, "group")
+        await ctx.send(
+            f"โหมดปัจจุบันคือ `{cur}` — พิมพ์ `!mode tts` (พูดตามที่คุณพิมพ์), `!mode wake` (ตอบตอนเรียกชื่อ) หรือ `!mode group` (ร่วมวงคุยอัตโนมัติ)"
+        )
+
+
+@bot.command(name="focus")
+@commands.is_owner()
+async def set_voice_focus(ctx: commands.Context, target: str = ""):
+    """ล็อกให้บอทฟังเฉพาะคนที่แท็ก (!focus @เพื่อน) หรือยกเลิก (!focus off)"""
+    if target.lower() in ("off", "all", "ยกเลิก", "ทุกคน"):
+        voice_focus_user[ctx.guild.id] = None
+        await ctx.send("ยกเลิกการล็อกเสียงแล้วครับ ตอนนี้บอทฟังทุกคนในห้องเสียง")
+        return
+
+    if ctx.message.mentions:
+        member = ctx.message.mentions[0]
+        voice_focus_user[ctx.guild.id] = member.id
+        await ctx.send(f"ล็อกให้บอทฟังเสียงเฉพาะ **{member.display_name}** แล้วครับ (พิมพ์ `!focus off` เพื่อกลับไปฟังทุกคน)")
+    else:
+        await ctx.send("ใช้คำสั่ง `!focus @ชื่อเพื่อน` เพื่อล็อกให้ฟังเฉพาะคนนั้น หรือ `!focus off` เพื่อฟังทุกคนครับ")
+
+
+@bot.command(name="reset")
+@commands.is_owner()
+async def reset_history(ctx: commands.Context):
+    """ล้างความจำการคุยในห้องและเซิร์ฟเวอร์นี้"""
+    channel_histories[ctx.channel.id].clear()
+    if ctx.guild:
+        channel_histories[ctx.guild.id].clear()
+    await ctx.send("ล้างความจำการคุยเรียบร้อยครับ เริ่มคุยใหม่ได้เลย!")
+
+
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise RuntimeError("กรุณาใส่ DISCORD_TOKEN ในไฟล์ .env ก่อนรันบอท")
+    logging.getLogger("discord.ext.voice_recv.reader").setLevel(logging.WARNING)
+    logging.getLogger("discord.ext.voice_recv.gateway").setLevel(logging.WARNING)
+    logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
+    bot.run(DISCORD_TOKEN)
