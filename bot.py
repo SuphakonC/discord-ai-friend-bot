@@ -1,12 +1,15 @@
 import array
 import asyncio
+import contextlib
 import glob
 import io
 import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
+import threading
 import time
 import wave
 from collections import defaultdict, deque
@@ -76,8 +79,10 @@ CHANNELS = 2
 SAMPLE_WIDTH = 2
 BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH
 MIN_SPEECH_SECONDS = 0.55
-SILENCE_TRIGGER_SECONDS = 0.70
+SILENCE_TRIGGER_SECONDS = 0.55
 MAX_BUFFER_SECONDS = 12.0
+# มีคนพูดจบแล้วแต่คนอื่นยังพูดอยู่ ให้รออีกไม่เกินเท่านี้ จะได้ฟังครบทุกคนและไม่พูดทับ
+WAIT_FOR_OTHERS_SECONDS = 1.0
 # พูดแทรกบอท: ต้องมีเสียงดังพอรวมกันนานเท่านี้ บอทถึงจะหยุดพูด (กันเสียงคลิกหรือเสียงหายใจ)
 BARGE_IN_SECONDS = 0.40
 BARGE_IN_RMS = 500.0
@@ -242,6 +247,11 @@ class FriendVoiceSink(voice_recv.AudioSink):
         """ดึงเสียงของเพื่อนที่พูดจบแล้ว (เงียบเกิน SILENCE_TRIGGER_SECONDS) เรียงตามคนที่พูดจบก่อน"""
         now = time.monotonic()
         ready: list[tuple[float, str, bytes]] = []
+
+        silences = [now - self.last_spoke.get(uid, 0.0) for uid, buf in list(self.buffers.items()) if buf]
+        someone_still_talking = any(silence < SILENCE_TRIGGER_SECONDS for silence in silences)
+        if someone_still_talking and max(silences) < SILENCE_TRIGGER_SECONDS + WAIT_FOR_OTHERS_SECONDS:
+            return []
 
         for uid in list(self.buffers.keys()):
             last_t = self.last_spoke.get(uid, 0.0)
@@ -417,6 +427,78 @@ async def generate_voice_reply(guild_id: int, utterances: list[tuple[str, bytes]
     return reply_text
 
 
+class StreamingPCMSource(discord.AudioSource):
+    """เล่นเสียง PCM ที่ทยอยมาถึง โดยไม่ต้องรอให้ครบทั้งประโยค"""
+
+    FRAME_BYTES = BYTES_PER_SECOND // 50  # 20 ms
+    PREBUFFER_BYTES = BYTES_PER_SECOND // 5  # เก็บไว้ 0.2 วินาทีก่อนเริ่มเล่น กันเสียงสะดุด
+
+    def __init__(self):
+        self.started = asyncio.Event()  # มีเสียงพอเริ่มเล่น หรือเสียงมาครบแล้ว
+        self._buffer = bytearray()
+        self._lock = threading.Lock()  # read() ถูกเรียกจากเธรดของ discord.py
+        self.finished = False
+
+    def feed(self, pcm: bytes):
+        with self._lock:
+            self._buffer.extend(pcm)
+            enough = len(self._buffer) >= self.PREBUFFER_BYTES
+        if enough:
+            self.started.set()
+
+    def finish(self):
+        with self._lock:
+            self.finished = True
+        self.started.set()
+
+    def read(self) -> bytes:
+        with self._lock:
+            if len(self._buffer) < self.FRAME_BYTES and not self.finished:
+                return bytes(self.FRAME_BYTES)  # เสียงมาไม่ทัน เปิดความเงียบคั่นไว้ก่อน
+            frame = bytes(self._buffer[: self.FRAME_BYTES])
+            del self._buffer[: self.FRAME_BYTES]
+        return frame.ljust(self.FRAME_BYTES, b"\0") if frame else b""
+
+
+async def stream_edge_tts(text: str, source: StreamingPCMSource):
+    """รับ MP3 จาก Edge-TTS ทีละชิ้น ให้ FFmpeg แปลงเป็น PCM แล้วป้อนเข้า source ทันที"""
+    process = await asyncio.create_subprocess_exec(
+        FFMPEG_PATH,
+        *("-loglevel", "error", "-probesize", "32", "-analyzeduration", "0", "-f", "mp3", "-i", "pipe:0"),
+        *("-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS), "pipe:1"),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    async def send_mp3():
+        try:
+            async with contextlib.aclosing(edge_tts.Communicate(text, voice=current_voice).stream()) as chunks:
+                async for chunk in chunks:
+                    if chunk["type"] == "audio":
+                        process.stdin.write(chunk["data"])
+                        await process.stdin.drain()
+        finally:
+            process.stdin.close()
+
+    sender = asyncio.create_task(send_mp3())
+    try:
+        while pcm := await process.stdout.read(8192):
+            source.feed(pcm)
+        await sender
+        await process.wait()
+    finally:
+        source.finish()
+        sender.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await sender  # รอให้ปิดการเชื่อมต่อกับ Edge-TTS เรียบร้อย
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
 async def speak_in_voice(
     vc: discord.VoiceClient, text: str, sink: FriendVoiceSink | None = None, interruptible: bool = False
 ):
@@ -425,13 +507,14 @@ async def speak_in_voice(
     interruptible=True: บอทยังฟังอยู่ตอนพูด และหยุดพูดทันทีเมื่อมีเพื่อนพูดแทรก
     """
     use_clone = current_tts_mode == "clone" and os.path.exists(REF_AUDIO_PATH)
-    suffix = ".wav" if use_clone else ".mp3"
-    tmp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-    tmp_path = tmp_file.name
-    tmp_file.close()
+    tmp_path = None
+    stream_task = None
 
     try:
         if use_clone:
+            tmp_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+            tmp_path = tmp_file.name
+            tmp_file.close()
             try:
                 async with _f5_lock:
                     await asyncio.to_thread(_synthesize_clone_sync, text, tmp_path)
@@ -439,9 +522,14 @@ async def speak_in_voice(
                 print(f"[F5-TTS Error] fallback เป็น Edge-TTS: {exc}")
                 use_clone = False
 
-        if not use_clone:
-            communicate = edge_tts.Communicate(text, voice=current_voice)
-            await communicate.save(tmp_path)
+        if use_clone:
+            speech = discord.FFmpegPCMAudio(tmp_path, executable=FFMPEG_PATH)
+        else:
+            speech = StreamingPCMSource()
+            stream_task = asyncio.create_task(stream_edge_tts(text, speech))
+            await speech.started.wait()
+            if speech.finished:
+                await stream_task  # ถ้าสร้างเสียงไม่สำเร็จ ให้ error ออกมาตรงนี้
 
         if not vc.is_connected():
             return
@@ -461,14 +549,9 @@ async def speak_in_voice(
         conn = getattr(vc, "_connection", None)
         dave = getattr(conn, "dave_session", None)
         print(
-            f"[TTS:{'clone' if use_clone else 'edge'}] size={os.path.getsize(tmp_path)}B "
-            f"mode={getattr(conn, 'mode', None)} dave_ready={getattr(dave, 'ready', None)} text={text[:40]}"
+            f"[TTS:{'clone' if use_clone else 'edge'}] mode={getattr(conn, 'mode', None)} dave_ready={getattr(dave, 'ready', None)} text={text[:40]}"
         )
-        source = discord.PCMVolumeTransformer(
-            discord.FFmpegPCMAudio(tmp_path, executable=FFMPEG_PATH),
-            volume=1.5,
-        )
-        vc.play(source, after=after_play)
+        vc.play(discord.PCMVolumeTransformer(speech, volume=1.5), after=after_play)
         while not done_event.is_set():
             try:
                 await asyncio.wait_for(done_event.wait(), timeout=0.05)
@@ -478,10 +561,16 @@ async def speak_in_voice(
                     # ห้ามใช้ vc.stop() เพราะของ VoiceRecvClient จะหยุดฟังไปด้วย
                     vc.stop_playing()
                     await done_event.wait()
+        if stream_task is not None and stream_task.done():
+            await stream_task  # เสียงขาดกลางคัน ให้ error ออกมา ไม่เงียบหายไปเฉยๆ
     finally:
         if sink is not None:
             sink.paused = False
-        if os.path.exists(tmp_path):
+        if stream_task is not None:
+            stream_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await stream_task
+        if tmp_path is not None and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
@@ -492,7 +581,7 @@ async def voice_monitor_loop(guild_id: int, vc: voice_recv.VoiceRecvClient, sink
     """วนตรวจจับเมื่อเพื่อนพูดจบ แล้วส่งให้ Gemini คิดคำตอบและพูดกลับอย่างรวดเร็ว"""
     try:
         while vc.is_connected():
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.05)
             if vc.is_playing():
                 continue
 
