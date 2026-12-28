@@ -1,0 +1,7 @@
+# ติดตั้งเพิ่มเฉพาะคนที่จะใช้เสียงตัวเอง (!voice clone) ต้องใช้ Python 3.10-3.12 และการ์ดจอ NVIDIA
+# torch 2.9 ขึ้นไปทำให้ f5-tts-th อ่านไฟล์เสียงไม่ได้ เพราะต้องมี torchcodec
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.8.0
+torchaudio==2.8.0
+f5-tts-th==1.0.9
+soundfile>=0.12
