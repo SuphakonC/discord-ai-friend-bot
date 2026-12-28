@@ -11,3 +11,4 @@ __pycache__/
 *.wav
 *.mp3
 my_voice_ref.txt
+profiles/*/voice_ref.txt
